@@ -497,3 +497,25 @@ def test_base_dataset_normalization():
         item_false["waveform"].mean(), torch.tensor(0.0), atol=1e-5
     )
     assert not torch.isclose(item_false["waveform"].std(), torch.tensor(1.0), atol=1e-5)
+
+    # All-zero waveform does not produce NaNs when normalized
+    class ZeroWaveformDataset(Dataset):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, idx):
+            return {
+                "waveform": torch.zeros((1, 1600), dtype=torch.float32),
+                "sample_rate": 16000,
+                "metadata": {"label": 0},
+            }
+
+    wrapped_zero = BaseDataset(
+        ZeroWaveformDataset(),
+        dataset_name="norm_zero",
+        sample_rate=16000,
+        normalize=True,
+    )
+    item_zero = wrapped_zero[0]
+    assert not torch.isnan(item_zero["waveform"]).any()
+    assert torch.all(item_zero["waveform"] == 0.0)

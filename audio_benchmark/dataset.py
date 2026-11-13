@@ -353,7 +353,7 @@ class BaseDataset(Dataset):
                             metadata[key] = val[:keep_len]
 
         if self.normalize:
-            waveform = (waveform - waveform.mean()) / waveform.std()
+            waveform = (waveform - waveform.mean()) / (waveform.std() + 1e-8)
 
         if self.length is not None and waveform.shape[-1] < self.length:
             cur_len = waveform.shape[-1]
