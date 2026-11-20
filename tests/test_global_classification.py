@@ -145,3 +145,24 @@ def test_global_classification_none_or_missing_classifier_raises():
         GlobalClassificationTask(classifier=None)
     with pytest.raises(TypeError):
         GlobalClassificationTask()
+
+
+@pytest.mark.parametrize("pooling", ["mean", "max", "first", "last"])
+def test_apply_pooling_chunked_matches_unchunked(pooling):
+    from audio_benchmark.tasks.base import BaseTask
+
+    reps = torch.randn(17, 10, 8, dtype=torch.float16)
+    expected = BaseTask.apply_pooling(reps, pooling, chunk_bytes=10**9)
+    # 160 bytes/sample -> chunk_bytes=400 processes 2 samples per chunk
+    chunked = BaseTask.apply_pooling(reps, pooling, chunk_bytes=400)
+    assert chunked.dtype == reps.dtype
+    assert chunked.shape == (17, 8)
+    assert torch.equal(chunked, expected)
+
+
+def test_apply_pooling_invalid_chunk_bytes_raises():
+    from audio_benchmark.tasks.base import BaseTask
+
+    reps = torch.randn(4, 5, 6)
+    with pytest.raises(ValueError, match="chunk_bytes must be a positive integer"):
+        BaseTask.apply_pooling(reps, "mean", chunk_bytes=0)

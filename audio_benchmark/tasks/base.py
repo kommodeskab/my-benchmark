@@ -6,6 +6,23 @@ from typing import Any
 import torch
 from torch.utils.data import Dataset
 
+_POOLING_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _pool_slice(representations: torch.Tensor, pooling: str) -> torch.Tensor:
+    """Apply pooling to a single tensor slice of shape (B, T', C')."""
+    if pooling == "mean":
+        return representations.mean(dim=1)
+    if pooling == "max":
+        return representations.amax(dim=1)
+    if pooling == "first":
+        return representations[:, 0, :]
+    if pooling == "last":
+        return representations[:, -1, :]
+    raise ValueError(
+        f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
+    )
+
 
 class BaseTask(ABC):
     """Abstract base class for benchmark tasks."""
@@ -102,28 +119,59 @@ class BaseTask(ABC):
     def apply_pooling(
         representations: torch.Tensor,
         pooling: str,
+        chunk_bytes: int = _POOLING_CHUNK_BYTES,
     ) -> torch.Tensor:
         """Apply temporal pooling across representations of shape (N, T', C').
+
+        When the input tensor exceeds ``chunk_bytes`` in size, pooling is performed in
+        sample-wise chunks to avoid paging large memory-mapped representations into RAM
+        all at once.
 
         Args:
             representations: Tensor of shape (N, T', C').
             pooling: Pooling mode ('mean', 'max', 'first', 'last').
+            chunk_bytes: Byte threshold above which chunked pooling is used (default: 64 MiB).
 
         Returns:
             torch.Tensor: Pooled 2D feature matrix of shape (N, C').
 
         Raises:
-            ValueError: If pooling method is unsupported.
+            ValueError: If pooling method is unsupported or chunk_bytes is not positive.
         """
-        if pooling == "mean":
-            return representations.mean(dim=1)
-        elif pooling == "max":
-            return representations.amax(dim=1)
-        elif pooling == "first":
-            return representations[:, 0, :]
-        elif pooling == "last":
-            return representations[:, -1, :]
-        else:
+        if pooling not in ("mean", "max", "first", "last"):
             raise ValueError(
                 f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
             )
+        if (
+            isinstance(chunk_bytes, bool)
+            or not isinstance(chunk_bytes, int)
+            or chunk_bytes <= 0
+        ):
+            raise ValueError(
+                f"chunk_bytes must be a positive integer, got {chunk_bytes!r}."
+            )
+
+        total_bytes = representations.numel() * representations.element_size()
+        if total_bytes <= chunk_bytes or representations.shape[0] <= 1:
+            return _pool_slice(representations, pooling)
+
+        num_samples = representations.shape[0]
+        num_channels = representations.shape[2]
+        bytes_per_sample = (
+            representations.shape[1] * num_channels * representations.element_size()
+        )
+        chunk_size = (
+            max(1, chunk_bytes // bytes_per_sample)
+            if bytes_per_sample > 0
+            else num_samples
+        )
+
+        pooled = torch.empty(
+            (num_samples, num_channels),
+            dtype=representations.dtype,
+            device=representations.device,
+        )
+        for start in range(0, num_samples, chunk_size):
+            end = min(start + chunk_size, num_samples)
+            pooled[start:end] = _pool_slice(representations[start:end], pooling)
+        return pooled

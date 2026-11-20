@@ -15,7 +15,7 @@ from tqdm import tqdm
 
 from audio_benchmark.dataset import collate_audio_batch, validate_dataset
 from audio_benchmark.exceptions import InvalidModelError, InvalidModelOutputError
-from audio_benchmark.utils import resolve_device
+from audio_benchmark.utils import resolve_device, resolve_feature_dtype
 
 
 def _cleanup_temp_file(path_to_delete: Path) -> None:
@@ -35,6 +35,7 @@ def extract_representations(
     num_workers: int = 0,
     mmap_path: str | Path | None = None,
     show_progress: bool = True,
+    dtype: str | torch.dtype | np.dtype[Any] = "float16",
 ) -> tuple[list[torch.Tensor], list[dict[str, Any]]]:
     """Extract representations from a dataset using a PyTorch representation model.
 
@@ -53,6 +54,8 @@ def extract_representations(
         mmap_path: Optional explicit filesystem path or directory for the memory-mapped `.npy` files.
             If None, temporary files are automatically created and cleaned up.
         show_progress: Whether to display a tqdm progress bar during feature extraction.
+        dtype: Storage dtype for extracted representations ('float16', 'float32', 'float64',
+            or corresponding torch.dtype / numpy.dtype). Defaults to 'float16'.
 
     Returns:
         tuple[list[torch.Tensor], list[dict[str, Any]]]:
@@ -63,7 +66,9 @@ def extract_representations(
         InvalidModelError: If model is not a torch.nn.Module.
         InvalidModelOutputError: If model output is not a non-empty list of 3D torch.Tensor objects
             with shape (B, C', T') or if batch dimensions mismatch.
+        ValueError: If dtype is not a supported floating-point dtype.
     """
+    np_dtype = resolve_feature_dtype(dtype)
     if not isinstance(model, torch.nn.Module):
         raise InvalidModelError(
             f"Expected model to be an instance of torch.nn.Module, got {type(model).__name__}."
@@ -177,7 +182,7 @@ def extract_representations(
                         mm = np.lib.format.open_memmap(
                             target_mmap_paths[rep_idx],
                             mode="w+",
-                            dtype=np.float32,
+                            dtype=np_dtype,
                             shape=(total_samples, t_init, c_init),
                         )
                         mms.append(mm)
@@ -217,7 +222,7 @@ def extract_representations(
                         new_mm = np.lib.format.open_memmap(
                             resized_path,
                             mode="w+",
-                            dtype=np.float32,
+                            dtype=np_dtype,
                             shape=(total_samples, current_t, c_prime),
                         )
                         new_mm[:] = 0.0
@@ -234,17 +239,17 @@ def extract_representations(
                         mms[rep_idx] = np.lib.format.open_memmap(
                             target_mmap_path,
                             mode="r+",
-                            dtype=np.float32,
+                            dtype=np_dtype,
                             shape=(total_samples, t_prime, c_prime),
                         )
 
-                    out_np = rep_tensor.detach().cpu().numpy().astype(np.float32)
+                    out_np = rep_tensor.detach().cpu().numpy().astype(np_dtype)
 
                     if current_t == t_prime and current_c == c_prime:
                         mms[rep_idx][cursor : cursor + batch_size_actual] = out_np
                     else:
                         padded_np = np.zeros(
-                            (batch_size_actual, t_prime, c_prime), dtype=np.float32
+                            (batch_size_actual, t_prime, c_prime), dtype=np_dtype
                         )
                         padded_np[:, :current_t, :] = out_np[:, :, :c_prime]
                         mms[rep_idx][cursor : cursor + batch_size_actual] = padded_np

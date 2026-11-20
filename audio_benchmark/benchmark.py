@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset
 
@@ -13,6 +14,7 @@ from audio_benchmark.cache import RepresentationCache
 from audio_benchmark.exceptions import InvalidModelOutputError
 from audio_benchmark.extractor import extract_representations
 from audio_benchmark.tasks.base import BaseTask
+from audio_benchmark.utils import resolve_feature_dtype
 
 
 @dataclass
@@ -155,13 +157,15 @@ class AudioBenchmark:
         device: str | torch.device,
         force_recompute: bool,
         show_progress: bool,
+        dtype: str | torch.dtype | np.dtype[Any] = "float16",
     ) -> tuple[list[torch.Tensor], list[dict[str, Any]], bool]:
         """Load or extract representations for a dataset."""
+        dtype_name = resolve_feature_dtype(dtype).name
         cached = False
         if (
             self.enable_cache
             and not force_recompute
-            and self.cache.has(model_name, resolved_name)
+            and self.cache.has(model_name, resolved_name, dtype=dtype_name)
         ):
             representations, metadata = self.cache.load(model_name, resolved_name)
             cached = True
@@ -181,6 +185,7 @@ class AudioBenchmark:
                     device=device,
                     mmap_path=mmap_path,
                     show_progress=show_progress,
+                    dtype=dtype_name,
                 )
 
                 self.cache.commit_temp_dir(
@@ -191,6 +196,7 @@ class AudioBenchmark:
                     representations_shapes=[
                         tuple(rep.shape) for rep in representations
                     ],
+                    dtype=dtype_name,
                 )
             else:
                 representations, metadata = extract_representations(
@@ -200,6 +206,7 @@ class AudioBenchmark:
                     device=device,
                     mmap_path=None,
                     show_progress=show_progress,
+                    dtype=dtype_name,
                 )
         return representations, metadata, cached
 
@@ -237,6 +244,7 @@ class AudioBenchmark:
         device: str | torch.device = "auto",
         force_recompute: bool = False,
         show_progress: bool = True,
+        dtype: str | torch.dtype | np.dtype[Any] = "float16",
     ) -> list[BenchmarkResult]:
         """Run representation extraction and benchmark evaluation for a model on train and test datasets.
 
@@ -247,6 +255,8 @@ class AudioBenchmark:
             device: Device to run representation model on ('auto', 'cpu', 'cuda', etc.).
             force_recompute: If True, bypass cache and recompute representations.
             show_progress: Whether to display a tqdm progress bar during feature extraction.
+            dtype: Storage dtype for extracted representations ('float16', 'float32', 'float64',
+                or corresponding torch.dtype / numpy.dtype). Defaults to 'float16'.
 
         Returns:
             list[BenchmarkResult]: A list of benchmark results, one for each representation in the model output list.
@@ -254,11 +264,13 @@ class AudioBenchmark:
         Raises:
             TypeError: If model is None.
             InvalidModelOutputError: If number of representations differs between train and test splits.
+            ValueError: If dtype is not a supported floating-point dtype.
         """
         if model is None:
             raise TypeError(
                 "model must be an instantiated torch.nn.Module instance, got None."
             )
+        dtype_name = resolve_feature_dtype(dtype).name
 
         train_reps, train_meta, train_cached = self._get_representations(
             model=model,
@@ -269,6 +281,7 @@ class AudioBenchmark:
             device=device,
             force_recompute=force_recompute,
             show_progress=show_progress,
+            dtype=dtype_name,
         )
 
         test_reps, test_meta, test_cached = self._get_representations(
@@ -280,6 +293,7 @@ class AudioBenchmark:
             device=device,
             force_recompute=force_recompute,
             show_progress=show_progress,
+            dtype=dtype_name,
         )
 
         if len(train_reps) != len(test_reps):

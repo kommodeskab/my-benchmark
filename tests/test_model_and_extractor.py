@@ -227,3 +227,44 @@ def test_extract_representations_variable_length_batches_expands_memmap(tmp_path
     assert metadata[0]["rep_lengths"][1] < metadata[1]["rep_lengths"][1]
     assert metadata[2]["rep_lengths"][1] < metadata[3]["rep_lengths"][1]
     assert metadata[3]["rep_lengths"][1] == expected_max_t_1
+    assert reps[0].dtype == torch.float16
+    assert reps[1].dtype == torch.float16
+
+
+@pytest.mark.parametrize(
+    ("dtype_arg", "expected_torch_dtype"),
+    [
+        ("float16", torch.float16),
+        ("float32", torch.float32),
+        (torch.float64, torch.float64),
+    ],
+)
+def test_extract_representations_dtypes(tmp_path, dtype_arg, expected_torch_dtype):
+    dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
+    model = DummyAudioModel(representation_dim=16)
+
+    reps, _ = extract_representations(
+        model=model,
+        dataset=dataset,
+        batch_size=2,
+        device="cpu",
+        mmap_path=tmp_path / "reps.npy",
+        show_progress=False,
+        dtype=dtype_arg,
+    )
+    assert reps[0].dtype == expected_torch_dtype
+    assert reps[1].dtype == expected_torch_dtype
+
+
+def test_extract_representations_rejects_invalid_dtype():
+    dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
+    model = DummyAudioModel(representation_dim=16)
+
+    with pytest.raises(ValueError, match="Unsupported feature dtype"):
+        extract_representations(
+            model=model,
+            dataset=dataset,
+            batch_size=2,
+            device="cpu",
+            dtype="bfloat16",
+        )

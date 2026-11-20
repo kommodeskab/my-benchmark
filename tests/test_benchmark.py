@@ -239,3 +239,49 @@ def test_benchmark_run_rejects_dataset_args(tmp_path):
 
     with pytest.raises(TypeError):
         benchmark.run(model=model, model_name="dummy", dataset=dataset)
+
+
+def test_benchmark_run_dtype_default_and_override(tmp_path):
+    train_dataset = DummyAudioDataset(num_samples=8, audio_length=320, num_classes=2)
+    test_dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
+    model = DummyAudioModel(representation_dim=16)
+    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
+
+    benchmark = AudioBenchmark(
+        dataset=train_dataset,
+        testset=test_dataset,
+        task=task,
+        dataset_name="dummy_audio",
+        cache_dir=tmp_path,
+        enable_cache=True,
+    )
+
+    res_default = benchmark.run(
+        model=model,
+        model_name="m_dtype",
+        batch_size=4,
+        device="cpu",
+        show_progress=False,
+    )
+    assert not res_default[0].cached
+    assert benchmark.cache.has("m_dtype", "dummy_audio_train", dtype="float16")
+
+    res_hit = benchmark.run(
+        model=model,
+        model_name="m_dtype",
+        batch_size=4,
+        device="cpu",
+        show_progress=False,
+    )
+    assert res_hit[0].cached
+
+    res_fp32 = benchmark.run(
+        model=model,
+        model_name="m_dtype",
+        batch_size=4,
+        device="cpu",
+        show_progress=False,
+        dtype="float32",
+    )
+    assert not res_fp32[0].cached
+    assert benchmark.cache.has("m_dtype", "dummy_audio_train", dtype="float32")

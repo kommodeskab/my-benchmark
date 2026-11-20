@@ -23,8 +23,10 @@ def test_cache_save_and_load(tmp_path):
     loaded_reps, loaded_meta = cache.load(model_name, dataset_name)
     assert isinstance(loaded_reps, list)
     assert len(loaded_reps) == 2
-    assert torch.allclose(reps[0], loaded_reps[0])
-    assert torch.allclose(reps[1], loaded_reps[1])
+    assert loaded_reps[0].dtype == torch.float16
+    assert loaded_reps[1].dtype == torch.float16
+    assert torch.allclose(reps[0].to(torch.float16), loaded_reps[0])
+    assert torch.allclose(reps[1].to(torch.float16), loaded_reps[1])
     assert len(loaded_meta) == 20
     assert loaded_meta[5]["label"] == metadata[5]["label"]
 
@@ -84,11 +86,44 @@ def test_cache_memmap_files_and_manifest(tmp_path):
     assert len(loaded_reps) == 2
     assert loaded_reps[0].shape == (15, 8, 32)
     assert loaded_reps[1].shape == (15, 4, 16)
+    assert loaded_reps[0].dtype == torch.float16
+    assert loaded_reps[1].dtype == torch.float16
     assert len(loaded_meta) == 15
-    assert torch.allclose(reps[0], loaded_reps[0])
-    assert torch.allclose(reps[1], loaded_reps[1])
+    assert torch.allclose(reps[0].to(torch.float16), loaded_reps[0])
+    assert torch.allclose(reps[1].to(torch.float16), loaded_reps[1])
 
     # Test copy-on-write behavior (modifying loaded tensor does not corrupt disk)
     loaded_reps[0][0, 0, 0] = 999.0
     fresh_reps, _ = cache.load(model_name, dataset_name)
     assert fresh_reps[0][0, 0, 0] != 999.0
+
+
+@pytest.mark.parametrize(
+    ("dtype_arg", "expected_torch_dtype", "expected_str"),
+    [
+        ("float16", torch.float16, "float16"),
+        (torch.float32, torch.float32, "float32"),
+        ("float64", torch.float64, "float64"),
+    ],
+)
+def test_cache_dtype_variants_and_has_check(
+    tmp_path, dtype_arg, expected_torch_dtype, expected_str
+):
+    cache = RepresentationCache(cache_dir=tmp_path)
+    reps = [torch.randn(4, 6, 8)]
+    meta = [{"idx": i} for i in range(4)]
+
+    cache.save("m", "d", reps, meta, dtype=dtype_arg)
+    assert cache.has("m", "d", dtype=expected_str)
+    other_dtype = "float32" if expected_str != "float32" else "float16"
+    assert not cache.has("m", "d", dtype=other_dtype)
+
+    loaded_reps, _ = cache.load("m", "d")
+    assert loaded_reps[0].dtype == expected_torch_dtype
+    assert torch.allclose(reps[0].to(expected_torch_dtype), loaded_reps[0])
+
+
+def test_cache_invalid_dtype_raises(tmp_path):
+    cache = RepresentationCache(cache_dir=tmp_path)
+    with pytest.raises(ValueError, match="Unsupported feature dtype"):
+        cache.save("m", "d", [torch.randn(2, 3, 4)], [{"idx": 0}], dtype="int32")

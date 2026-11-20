@@ -3,8 +3,52 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
+import numpy as np
 import torch
+
+_SUPPORTED_FEATURE_DTYPES: dict[Any, np.dtype[Any]] = {
+    "float16": np.dtype(np.float16),
+    torch.float16: np.dtype(np.float16),
+    np.float16: np.dtype(np.float16),
+    np.dtype(np.float16): np.dtype(np.float16),
+    "float32": np.dtype(np.float32),
+    torch.float32: np.dtype(np.float32),
+    np.float32: np.dtype(np.float32),
+    np.dtype(np.float32): np.dtype(np.float32),
+    "float64": np.dtype(np.float64),
+    torch.float64: np.dtype(np.float64),
+    np.float64: np.dtype(np.float64),
+    np.dtype(np.float64): np.dtype(np.float64),
+}
+
+
+def resolve_feature_dtype(
+    dtype: str | torch.dtype | np.dtype[Any] = "float16",
+) -> np.dtype[Any]:
+    """Resolve a feature storage dtype specification to a supported NumPy dtype.
+
+    Args:
+        dtype: Target floating-point dtype ('float16', 'float32', 'float64', or corresponding
+            torch.dtype / numpy.dtype). Defaults to 'float16'.
+
+    Returns:
+        np.dtype: Resolved NumPy dtype (whose `.name` is 'float16', 'float32', or 'float64').
+
+    Raises:
+        ValueError: If dtype is not one of the supported floating-point dtypes.
+    """
+    key: Any = dtype.strip().lower() if isinstance(dtype, str) else dtype
+    try:
+        resolved = _SUPPORTED_FEATURE_DTYPES.get(key)
+    except TypeError:
+        resolved = None
+    if resolved is None:
+        raise ValueError(
+            f"Unsupported feature dtype {dtype!r}. Supported dtypes are: 'float16', 'float32', 'float64'."
+        )
+    return resolved
 
 
 def resolve_device(device: str | torch.device | None = "auto") -> torch.device:
