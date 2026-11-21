@@ -268,3 +268,90 @@ def test_extract_representations_rejects_invalid_dtype():
             device="cpu",
             dtype="bfloat16",
         )
+
+
+def test_extract_representations_with_pooling_matches_full_pooling(tmp_path):
+    from audio_benchmark.tasks.base import BaseTask
+
+    dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
+    model = DummyAudioModel(representation_dim=16)
+
+    full_reps, full_meta = extract_representations(
+        model=model,
+        dataset=dataset,
+        batch_size=2,
+        device="cpu",
+        show_progress=False,
+    )
+    pooled_reps, pooled_meta = extract_representations(
+        model=model,
+        dataset=dataset,
+        batch_size=2,
+        device="cpu",
+        mmap_path=tmp_path / "pooled.npy",
+        show_progress=False,
+        pooling="mean",
+    )
+
+    assert len(pooled_reps) == len(full_reps)
+    for full_r, pooled_r in zip(full_reps, pooled_reps, strict=True):
+        assert pooled_r.ndim == 2
+        assert torch.allclose(
+            pooled_r, BaseTask.apply_pooling(full_r, "mean"), rtol=1e-3, atol=1e-3
+        )
+    assert pooled_meta[0]["rep_lengths"] == full_meta[0]["rep_lengths"]
+
+
+def test_extract_representations_rejects_invalid_pooling():
+    dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
+    model = DummyAudioModel(representation_dim=16)
+
+    with pytest.raises(ValueError, match="Unknown pooling method"):
+        extract_representations(
+            model=model,
+            dataset=dataset,
+            batch_size=2,
+            device="cpu",
+            pooling="sum",
+        )
+
+
+def test_extract_representations_rejects_inconsistent_channel_dim():
+    class _ChangingChannelModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            channels = 8 if self.calls == 1 else 12
+            return [torch.randn(x.shape[0], channels, 5)]
+
+    dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
+    with pytest.raises(InvalidModelOutputError, match="Inconsistent feature dimension"):
+        extract_representations(
+            model=_ChangingChannelModel(),
+            dataset=dataset,
+            batch_size=2,
+            device="cpu",
+            show_progress=False,
+        )
+
+
+@pytest.mark.parametrize("bad_shape", [(8, 0), (0, 5)])
+def test_extract_representations_rejects_zero_sized_dimensions(bad_shape):
+    class _ZeroDimModel(nn.Module):
+        def forward(self, x):
+            return [torch.empty(x.shape[0], bad_shape[0], bad_shape[1])]
+
+    dataset = DummyAudioDataset(num_samples=2, audio_length=320, num_classes=2)
+    with pytest.raises(
+        InvalidModelOutputError, match="non-zero feature and temporal dimensions"
+    ):
+        extract_representations(
+            model=_ZeroDimModel(),
+            dataset=dataset,
+            batch_size=2,
+            device="cpu",
+            show_progress=False,
+        )

@@ -362,3 +362,55 @@ def test_sequence_modeling_task_with_rep_length_slicing():
     assert res["task"] == "sequence_modeling"
     assert res["probe"] == "TransformerDecoderProbe"
     assert 0.0 <= res["sequence_accuracy"] <= 1.0
+
+
+def test_sequence_modeling_accepts_float16_and_validates_lengths():
+    from audio_benchmark.exceptions import TaskError
+
+    train_reps = torch.randn(4, 12, 8, dtype=torch.float16)
+    train_meta = [{"tokens": ["a", "b"], "rep_length": 6 + i} for i in range(4)]
+    test_reps = torch.randn(2, 12, 8, dtype=torch.float16)
+    test_meta = [{"tokens": ["a", "b"], "rep_length": 8} for _ in range(2)]
+
+    for probe in (
+        CTCSequenceProbe(epochs=1, batch_size=2, device="cpu", show_progress=False),
+        TransformerDecoderProbe(
+            d_model=8,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=16,
+            epochs=1,
+            batch_size=2,
+            device="cpu",
+            show_progress=False,
+        ),
+    ):
+        task = SequenceModelingTask(probe=probe)
+        res = task.evaluate(train_reps, train_meta, test_reps, test_meta)
+        assert res["token_error_rate"] >= 0.0
+
+    with pytest.raises(TaskError, match="Length mismatch"):
+        SequenceModelingTask(probe=CTCSequenceProbe(epochs=1, device="cpu")).evaluate(
+            train_reps, train_meta[:2], test_reps, test_meta
+        )
+
+
+def test_sequence_modeling_accepts_list_of_2d_tensors_and_validates_probes():
+    train_list = [torch.randn(5, 8), torch.randn(9, 8)]
+    train_meta = [{"tokens": ["a", "b"]}, {"tokens": ["b"]}]
+    test_list = [torch.randn(6, 8)]
+    test_meta = [{"tokens": ["a"]}]
+
+    task = SequenceModelingTask(
+        probe=CTCSequenceProbe(
+            epochs=1, batch_size=2, device="cpu", show_progress=False
+        )
+    )
+    res = task.evaluate(train_list, train_meta, test_list, test_meta)
+    assert res["token_error_rate"] >= 0.0
+
+    with pytest.raises(ValueError, match="divisible by nhead"):
+        TransformerDecoderProbe(d_model=10, nhead=4)
+
+    with pytest.raises(ValueError, match="Length mismatch"):
+        CTCSequenceProbe(epochs=1, device="cpu").fit(train_list, [[0]], vocab_size=2)

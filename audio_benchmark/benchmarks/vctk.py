@@ -3,8 +3,9 @@
 from pathlib import Path
 
 from audio_benchmark.benchmark import AudioBenchmark
+from audio_benchmark.benchmarks._common import prepare_benchmark_datasets
 from audio_benchmark.classifiers.models import LinearBenchmarkClassifier
-from audio_benchmark.dataset import BaseDataset, deterministic_random_subset
+from audio_benchmark.dataset import validate_subset_args
 from audio_benchmark.datasets.vctk import VCTKDataset
 from audio_benchmark.tasks.global_classification import GlobalClassificationTask
 
@@ -39,48 +40,25 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
         enable_cache: bool = True,
     ) -> None:
         """Initialize VCTKGenderClassificationBenchmark."""
-        if max_size is not None and (not isinstance(max_size, int) or max_size <= 0):
-            raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
-        if not isinstance(seed, int):
-            raise TypeError(f"seed must be an integer, got {seed!r}")
-
-        task = GlobalClassificationTask(
-            classifier=LinearBenchmarkClassifier(model_type="ridge"),
-            label_key="gender",
-        )
-        train_ds = VCTKDataset(
-            split="train",
-            data_dir=data_dir,
-        )
-        val_ds = VCTKDataset(
-            split="val",
-            data_dir=data_dir,
-        )
-
-        train_ds = deterministic_random_subset(train_ds, max_size=max_size, seed=seed)
-        val_ds = deterministic_random_subset(val_ds, max_size=max_size, seed=seed)
-
-        wrapped_train_ds = BaseDataset(
-            dataset=train_ds,
-            dataset_name="VCTK train",
-            sample_rate=16000,
+        validate_subset_args(max_size, seed)
+        train_ds, val_ds = prepare_benchmark_datasets(
+            train_dataset=VCTKDataset(split="train", data_dir=data_dir),
+            test_dataset=VCTKDataset(split="val", data_dir=data_dir),
+            train_name="VCTK train",
+            test_name="VCTK val",
             length=48000,
-            normalize=True,
+            max_size=max_size,
+            seed=seed,
         )
-        wrapped_val_ds = BaseDataset(
-            dataset=val_ds,
-            dataset_name="VCTK val",
-            sample_rate=16000,
-            length=48000,
-            normalize=True,
-        )
-
         super().__init__(
-            dataset=wrapped_train_ds,
-            testset=wrapped_val_ds,
-            task=task,
-            dataset_name="VCTK train",
-            testset_name="VCTK val",
+            dataset=train_ds,
+            testset=val_ds,
+            task=GlobalClassificationTask(
+                classifier=LinearBenchmarkClassifier(model_type="ridge"),
+                label_key="gender",
+            ),
+            dataset_name=train_ds.dataset_name,
+            testset_name=val_ds.dataset_name,
             cache_dir=cache_dir,
             enable_cache=enable_cache,
         )

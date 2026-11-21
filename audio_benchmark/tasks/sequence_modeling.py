@@ -97,17 +97,19 @@ class SequenceModelingTask(BaseTask):
 
     def _prepare_split(
         self,
-        representations: torch.Tensor,
+        representations: Any,
         metadata: list[dict[str, Any]],
         split_name: str,
     ) -> tuple[list[torch.Tensor], list[list[Any]]]:
-        """Extract unpadded per-clip representations and token sequences for a split."""
+        """Extract zero-copy unpadded per-clip representation views and token sequences."""
+        self._validate_split_lengths(representations, metadata, split_name)
         prefix = f"{split_name.capitalize()} sample"
         targets = self._extract_sequences(metadata, prefix=prefix)
+        # Keep zero-copy views into memory-mapped tensors; probes cast per mini-batch to float32.
         reps = [
-            representations[
-                i, : int(meta.get("rep_length", representations.shape[1]))
-            ].to(torch.float32)
+            representations[i][: int(meta["rep_length"])]
+            if "rep_length" in meta
+            else representations[i]
             for i, meta in enumerate(metadata)
         ]
         return reps, targets
@@ -179,30 +181,20 @@ class SequenceModelingTask(BaseTask):
         Returns:
             dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
         """
-        if not isinstance(dataset, Dataset):
-            raise TypeError(
-                f"dataset must be an instance of Dataset, got {type(dataset).__name__}."
-            )
-        if testset is not None and not isinstance(testset, Dataset):
-            raise TypeError(
-                f"testset must be an instance of Dataset, got {type(testset).__name__}."
-            )
-        self.validate_dataset(dataset)
-        if testset is not None:
-            self.validate_dataset(testset)
-
-        train_metadata = self.extract_metadata(dataset)
-        test_metadata = (
-            self.extract_metadata(testset) if testset is not None else train_metadata
-        )
-
+        train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
         raw_train_targets = self._extract_sequences(train_metadata)
-        raw_test_targets = self._extract_sequences(test_metadata, prefix="Test sample")
-        all_targets = raw_train_targets + (
-            raw_test_targets if testset is not None else []
+        raw_test_targets = (
+            self._extract_sequences(test_metadata, prefix="Test sample")
+            if testset is not None
+            else raw_train_targets
+        )
+        all_targets = (
+            raw_train_targets + raw_test_targets
+            if testset is not None
+            else raw_train_targets
         )
 
-        vocab = Vocabulary(raw_train_targets + raw_test_targets)
+        vocab = Vocabulary(all_targets)
         vocab_size = len(vocab)
         if vocab_size < 1:
             raise TaskError("Target vocabulary is empty.")

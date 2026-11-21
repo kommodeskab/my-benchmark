@@ -60,15 +60,13 @@ class DummyAudioDataset(Dataset):
             ).astype(np.float32)
             audio_tensor = torch.from_numpy(signal).unsqueeze(0)  # Shape (1, T)
 
-            # Per-frame targets and labels matching length T
-            frame_labels = [
-                label if i < audio_length // 2 else (label + 1) % num_classes
-                for i in range(audio_length)
-            ]
-            frame_targets = [
-                float(freq) + 10.0 * np.sin(4 * np.pi * t[i])
-                for i in range(audio_length)
-            ]
+            half = audio_length // 2
+            frame_labels = [label] * half + [(label + 1) % num_classes] * (
+                audio_length - half
+            )
+            frame_targets = (
+                float(freq) + 10.0 * np.sin(4 * np.pi * t).astype(np.float64)
+            ).tolist()
 
             # Variable-length target token sequence (e.g. phonemes or words)
             seq_len = 2 + (idx % 3)

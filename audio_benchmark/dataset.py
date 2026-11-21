@@ -9,6 +9,27 @@ from torch.utils.data import Dataset, Subset
 
 from audio_benchmark.exceptions import InvalidDatasetError
 
+_FRAME_PAD_VALUES: dict[str, int | float] = {"frame_targets": 0.0, "frame_labels": 0}
+
+
+def validate_subset_args(max_size: int | None, seed: int) -> None:
+    """Validate ``max_size`` and ``seed`` arguments for deterministic subsetting.
+
+    Args:
+        max_size: Optional positive integer sample cap.
+        seed: Integer random seed.
+
+    Raises:
+        ValueError: If max_size is provided and is not a positive integer.
+        TypeError: If seed is not an integer.
+    """
+    if max_size is not None and (
+        isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0
+    ):
+        raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"seed must be an integer, got {seed!r}")
+
 
 def deterministic_random_subset(
     dataset: Any,
@@ -34,12 +55,9 @@ def deterministic_random_subset(
         ValueError: If max_size is not a positive integer.
         TypeError: If seed is not an integer.
     """
+    validate_subset_args(max_size, seed)
     if max_size is None:
         return dataset
-    if not isinstance(max_size, int) or max_size <= 0:
-        raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
-    if not isinstance(seed, int):
-        raise TypeError(f"seed must be an integer, got {seed!r}")
 
     dataset_len = len(dataset)
     if max_size >= dataset_len:
@@ -91,17 +109,18 @@ def parse_dataset_item(item: Any) -> dict[str, Any]:
         raise InvalidDatasetError(
             f"Dataset item['waveform'] must be a torch.Tensor, but got {type(waveform).__name__}."
         )
-
     if waveform.ndim != 2 or waveform.shape[0] != 1:
         raise InvalidDatasetError(
             f"Waveform must have shape (1, T), but got shape {tuple(waveform.shape)}."
         )
-
-    if not isinstance(sample_rate, int) or sample_rate <= 0:
+    if (
+        isinstance(sample_rate, bool)
+        or not isinstance(sample_rate, int)
+        or sample_rate <= 0
+    ):
         raise InvalidDatasetError(
             f"Dataset item['sample_rate'] must be a positive integer, but got {sample_rate!r}."
         )
-
     if not isinstance(metadata, dict):
         raise InvalidDatasetError(
             f"Dataset item['metadata'] must be a dict, but got {type(metadata).__name__}."
@@ -175,13 +194,10 @@ def collate_audio_batch(
     metadatas = []
     for item in parsed_items:
         meta = dict(item["metadata"])
-        if "audio_length" not in meta:
-            meta["audio_length"] = item["waveform"].shape[-1]
+        meta.setdefault("audio_length", item["waveform"].shape[-1])
         metadatas.append(meta)
 
-    lengths = [audio.shape[-1] for audio in audios]
-    max_len = max(lengths)
-
+    max_len = max(audio.shape[-1] for audio in audios)
     padded_audios = [
         torch.nn.functional.pad(a, (0, max_len - a.shape[-1]))
         if a.shape[-1] < max_len
@@ -245,11 +261,17 @@ class BaseDataset(Dataset):
             raise InvalidDatasetError("Wrapped dataset cannot be a string or bytes.")
         if not isinstance(dataset_name, str) or not dataset_name.strip():
             raise ValueError("dataset_name must be a non-empty string.")
-        if not isinstance(sample_rate, int) or sample_rate <= 0:
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, int)
+            or sample_rate <= 0
+        ):
             raise ValueError(
                 f"sample_rate must be a positive integer, got {sample_rate}."
             )
-        if length is not None and (not isinstance(length, int) or length <= 0):
+        if length is not None and (
+            isinstance(length, bool) or not isinstance(length, int) or length <= 0
+        ):
             raise ValueError(f"length must be a positive integer, got {length}.")
         if not isinstance(normalize, bool):
             raise TypeError(
@@ -283,8 +305,28 @@ class BaseDataset(Dataset):
         Raises:
             InvalidDatasetError: If item structure or types are invalid.
         """
-        raw_item = self.dataset[idx]
-        return self.process_item(raw_item)
+        return self.process_item(self.dataset[idx])
+
+    @staticmethod
+    def _validate_frame_metadata(metadata: dict[str, Any]) -> list[str]:
+        """Validate present frame-level metadata keys and return those found."""
+        present_keys: list[str] = []
+        for key in _FRAME_PAD_VALUES:
+            if key not in metadata:
+                continue
+            val = metadata[key]
+            if isinstance(val, dict):
+                for k in val:
+                    if isinstance(k, bool) or not isinstance(k, int):
+                        raise InvalidDatasetError(
+                            f"Timestamp key {k!r} in '{key}' must be an integer, got {type(k).__name__}."
+                        )
+            elif not isinstance(val, list):
+                raise InvalidDatasetError(
+                    f"Metadata key '{key}' must be a list or dict[int, Any], got {type(val).__name__}."
+                )
+            present_keys.append(key)
+        return present_keys
 
     def process_item(self, item: dict[str, Any]) -> dict[str, Any]:
         """Process an individual raw dataset sample.
@@ -305,52 +347,32 @@ class BaseDataset(Dataset):
         waveform = parsed["waveform"]
         orig_sr = parsed["sample_rate"]
         metadata = dict(parsed["metadata"])
-
-        for key in ("frame_targets", "frame_labels"):
-            if key in metadata:
-                val = metadata[key]
-                if isinstance(val, dict):
-                    for k in val:
-                        if not isinstance(k, int):
-                            raise InvalidDatasetError(
-                                f"Timestamp key {k!r} in '{key}' must be an integer, got {type(k).__name__}."
-                            )
-                elif isinstance(val, list):
-                    pass
-                else:
-                    raise InvalidDatasetError(
-                        f"Metadata key '{key}' must be a list or dict[int, Any], got {type(val).__name__}."
-                    )
+        frame_keys = self._validate_frame_metadata(metadata)
 
         if orig_sr != self.sample_rate:
             waveform = torchaudio.functional.resample(
                 waveform, orig_freq=orig_sr, new_freq=self.sample_rate
             )
             ratio = self.sample_rate / orig_sr
-            for key in ("frame_targets", "frame_labels"):
-                if key in metadata:
-                    val = metadata[key]
-                    if isinstance(val, dict):
-                        metadata[key] = {round(k * ratio): v for k, v in val.items()}
+            for key in frame_keys:
+                val = metadata[key]
+                if isinstance(val, dict):
+                    metadata[key] = {round(k * ratio): v for k, v in val.items()}
 
-        if self.length is not None:
+        if self.length is not None and waveform.shape[-1] > self.length:
             cur_len = waveform.shape[-1]
-            if cur_len > self.length:
-                waveform = waveform[..., : self.length]
-                for key in ("frame_targets", "frame_labels"):
-                    if key in metadata:
-                        val = metadata[key]
-                        if isinstance(val, dict):
-                            metadata[key] = {
-                                k: v for k, v in val.items() if k < self.length
-                            }
-                        else:
-                            keep_len = (
-                                self.length
-                                if len(val) == cur_len
-                                else max(1, round(len(val) * self.length / cur_len))
-                            )
-                            metadata[key] = val[:keep_len]
+            waveform = waveform[..., : self.length]
+            for key in frame_keys:
+                val = metadata[key]
+                if isinstance(val, dict):
+                    metadata[key] = {k: v for k, v in val.items() if k < self.length}
+                else:
+                    keep_len = (
+                        self.length
+                        if len(val) == cur_len
+                        else max(1, round(len(val) * self.length / cur_len))
+                    )
+                    metadata[key] = val[:keep_len]
 
         if self.normalize:
             waveform = (waveform - waveform.mean()) / (waveform.std() + 1e-8)
@@ -359,20 +381,16 @@ class BaseDataset(Dataset):
             cur_len = waveform.shape[-1]
             pad_amount = self.length - cur_len
             waveform = torch.nn.functional.pad(waveform, (0, pad_amount), value=0.0)
-            pad_val_map = {"frame_targets": 0.0, "frame_labels": 0}
-            for key in ("frame_targets", "frame_labels"):
-                if key in metadata:
-                    val = metadata[key]
-                    if isinstance(val, dict):
-                        pass
-                    else:
-                        target_pad = (
-                            pad_amount
-                            if len(val) == cur_len
-                            else round(len(val) * self.length / cur_len) - len(val)
-                        )
-                        if target_pad > 0:
-                            metadata[key] = val + [pad_val_map.get(key, 0)] * target_pad
+            for key in frame_keys:
+                val = metadata[key]
+                if isinstance(val, list):
+                    target_pad = (
+                        pad_amount
+                        if len(val) == cur_len
+                        else round(len(val) * self.length / cur_len) - len(val)
+                    )
+                    if target_pad > 0:
+                        metadata[key] = val + [_FRAME_PAD_VALUES[key]] * target_pad
 
         metadata["audio_length"] = waveform.shape[-1]
         return {

@@ -3,8 +3,9 @@
 from pathlib import Path
 
 from audio_benchmark.benchmark import AudioBenchmark
+from audio_benchmark.benchmarks._common import prepare_benchmark_datasets
 from audio_benchmark.classifiers.models import LinearBenchmarkClassifier
-from audio_benchmark.dataset import BaseDataset, deterministic_random_subset
+from audio_benchmark.dataset import validate_subset_args
 from audio_benchmark.datasets.ptdb import PTDBTUGDataset
 from audio_benchmark.tasks.frame_classification import FrameClassificationTask
 
@@ -40,47 +41,25 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         enable_cache: bool = True,
     ) -> None:
         """Initialize PTDBPitchClassificationBenchmark."""
-        if max_size is not None and (not isinstance(max_size, int) or max_size <= 0):
-            raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
-        if not isinstance(seed, int):
-            raise TypeError(f"seed must be an integer, got {seed!r}")
-
-        task = FrameClassificationTask(
-            classifier=LinearBenchmarkClassifier(model_type="ridge"),
-            label_key="cents_class",
-            ignore_label=0,
+        validate_subset_args(max_size, seed)
+        train_ds, val_ds = prepare_benchmark_datasets(
+            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir),
+            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir),
+            train_name="PTDB-TUG train",
+            test_name="PTDB-TUG val",
+            max_size=max_size,
+            seed=seed,
         )
-        train_ds = PTDBTUGDataset(
-            split="train",
-            data_dir=data_dir,
-        )
-        val_ds = PTDBTUGDataset(
-            split="val",
-            data_dir=data_dir,
-        )
-
-        train_ds = deterministic_random_subset(train_ds, max_size=max_size, seed=seed)
-        val_ds = deterministic_random_subset(val_ds, max_size=max_size, seed=seed)
-
-        wrapped_train_ds = BaseDataset(
-            dataset=train_ds,
-            dataset_name="PTDB-TUG train",
-            sample_rate=16000,
-            normalize=True,
-        )
-        wrapped_val_ds = BaseDataset(
-            dataset=val_ds,
-            dataset_name="PTDB-TUG val",
-            sample_rate=16000,
-            normalize=True,
-        )
-
         super().__init__(
-            dataset=wrapped_train_ds,
-            testset=wrapped_val_ds,
-            task=task,
-            dataset_name="PTDB-TUG train",
-            testset_name="PTDB-TUG val",
+            dataset=train_ds,
+            testset=val_ds,
+            task=FrameClassificationTask(
+                classifier=LinearBenchmarkClassifier(model_type="ridge"),
+                label_key="cents_class",
+                ignore_label=0,
+            ),
+            dataset_name=train_ds.dataset_name,
+            testset_name=val_ds.dataset_name,
             cache_dir=cache_dir,
             enable_cache=enable_cache,
         )
@@ -116,46 +95,24 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         enable_cache: bool = True,
     ) -> None:
         """Initialize PTDBVoiceActivityClassificationBenchmark."""
-        if max_size is not None and (not isinstance(max_size, int) or max_size <= 0):
-            raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
-        if not isinstance(seed, int):
-            raise TypeError(f"seed must be an integer, got {seed!r}")
-
-        task = FrameClassificationTask(
-            classifier=LinearBenchmarkClassifier(model_type="ridge"),
-            label_key="voice_activity",
+        validate_subset_args(max_size, seed)
+        train_ds, val_ds = prepare_benchmark_datasets(
+            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir),
+            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir),
+            train_name="PTDB-TUG train",
+            test_name="PTDB-TUG val",
+            max_size=max_size,
+            seed=seed,
         )
-        train_ds = PTDBTUGDataset(
-            split="train",
-            data_dir=data_dir,
-        )
-        val_ds = PTDBTUGDataset(
-            split="val",
-            data_dir=data_dir,
-        )
-
-        train_ds = deterministic_random_subset(train_ds, max_size=max_size, seed=seed)
-        val_ds = deterministic_random_subset(val_ds, max_size=max_size, seed=seed)
-
-        wrapped_train_ds = BaseDataset(
-            dataset=train_ds,
-            dataset_name="PTDB-TUG train",
-            sample_rate=16000,
-            normalize=True,
-        )
-        wrapped_val_ds = BaseDataset(
-            dataset=val_ds,
-            dataset_name="PTDB-TUG val",
-            sample_rate=16000,
-            normalize=True,
-        )
-
         super().__init__(
-            dataset=wrapped_train_ds,
-            testset=wrapped_val_ds,
-            task=task,
-            dataset_name="PTDB-TUG train",
-            testset_name="PTDB-TUG val",
+            dataset=train_ds,
+            testset=val_ds,
+            task=FrameClassificationTask(
+                classifier=LinearBenchmarkClassifier(model_type="ridge"),
+                label_key="voice_activity",
+            ),
+            dataset_name=train_ds.dataset_name,
+            testset_name=val_ds.dataset_name,
             cache_dir=cache_dir,
             enable_cache=enable_cache,
         )

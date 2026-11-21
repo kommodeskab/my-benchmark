@@ -33,7 +33,9 @@ def _pad_representation_batch(
 
     lengths = [int(r.shape[0]) for r in reps]
     max_len = max(lengths)
-    stacked = nn.utils.rnn.pad_sequence(list(reps), batch_first=True)
+    stacked = nn.utils.rnn.pad_sequence(
+        [r.to(torch.float32) for r in reps], batch_first=True
+    )
     memory_key_padding_mask = torch.arange(max_len).unsqueeze(0) >= torch.tensor(
         lengths
     ).unsqueeze(1)
@@ -159,13 +161,22 @@ class CTCSequenceProbe(BaseSequenceProbe):
 
         Returns:
             CTCSequenceProbe: Fitted probe instance.
+
+        Raises:
+            ValueError: If X is empty or X and targets differ in length.
         """
+        if not X:
+            raise ValueError("Cannot fit CTCSequenceProbe on empty input.")
+        if len(X) != len(targets):
+            raise ValueError(
+                f"Length mismatch: {len(X)} representations vs {len(targets)} target sequences."
+            )
         in_dim = X[0].shape[-1]
         self.model = _TorchCTCProbe(in_dim=in_dim, vocab_size=vocab_size).to(
             self.device
         )
 
-        pairs = list(zip(X, targets, strict=False))
+        pairs = list(zip(X, targets, strict=True))
         loader = DataLoader(
             pairs,  # type: ignore[arg-type]
             batch_size=max(1, min(self.batch_size, len(pairs))),
@@ -330,7 +341,7 @@ class _TorchTransformerDecoder(nn.Module):
             for tok in seq[1:]:
                 if tok == self.EOS_ID:
                     break
-                if tok != self.PAD_ID:
+                if tok >= self.NUM_SPECIAL:
                     toks.append(int(tok - self.NUM_SPECIAL))
             decoded_batch.append(toks)
         return decoded_batch
@@ -398,6 +409,10 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         device: str | torch.device = "auto",
         show_progress: bool = True,
     ):
+        if d_model % nhead != 0:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by nhead ({nhead})."
+            )
         self.d_model = d_model
         self.nhead = nhead
         self.num_layers = num_layers
@@ -426,7 +441,16 @@ class TransformerDecoderProbe(BaseSequenceProbe):
 
         Returns:
             TransformerDecoderProbe: Fitted probe instance.
+
+        Raises:
+            ValueError: If X is empty or X and targets differ in length.
         """
+        if not X:
+            raise ValueError("Cannot fit TransformerDecoderProbe on empty input.")
+        if len(X) != len(targets):
+            raise ValueError(
+                f"Length mismatch: {len(X)} representations vs {len(targets)} target sequences."
+            )
         in_dim = X[0].shape[-1]
         self.model = _TorchTransformerDecoder(
             in_dim=in_dim,
@@ -441,7 +465,7 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         max_target_len = max(len(t) for t in targets) if targets else 0
         self.max_gen_len = max_target_len + 15
 
-        pairs = list(zip(X, targets, strict=False))
+        pairs = list(zip(X, targets, strict=True))
         loader = DataLoader(
             pairs,  # type: ignore[arg-type]
             batch_size=max(1, min(self.batch_size, len(pairs))),

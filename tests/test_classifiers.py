@@ -218,3 +218,21 @@ def test_transformer_classifier_feature_normalization():
     preds = clf.predict(X[8:])
     assert isinstance(preds, torch.Tensor)
     assert len(preds) == 2
+
+
+def test_torch_classifiers_empty_predict_returns_empty_long_tensor(synthetic_data):
+    X_train, y_train, _, _ = synthetic_data
+
+    mlp = MLPBenchmarkClassifier(hidden_dim=16, epochs=1, batch_size=8, device="cpu")
+    mlp.fit(X_train, y_train)
+    mlp_empty = mlp.predict(torch.empty(0, X_train.shape[1]))
+    assert mlp_empty.shape == (0,)
+    assert mlp_empty.dtype == torch.long
+
+    tf = TransformerBenchmarkClassifier(
+        d_model=16, nhead=2, num_layers=1, dim_feedforward=32, epochs=1, device="cpu"
+    )
+    tf.fit(X_train, y_train)
+    tf_empty = tf.predict(torch.empty(0, 4, X_train.shape[1]))
+    assert tf_empty.shape == (0,)
+    assert tf_empty.dtype == torch.long

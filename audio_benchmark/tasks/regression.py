@@ -5,13 +5,13 @@ from typing import Any
 
 import numpy as np
 import torch
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from torch.utils.data import Dataset
 
 from audio_benchmark.dataset import validate_dataset
 from audio_benchmark.exceptions import InvalidDatasetError, TaskError
 from audio_benchmark.regressors.models import BaseRegressor
-from audio_benchmark.tasks.base import BaseTask
+from audio_benchmark.tasks.base import BaseTask, compute_regression_baseline
+from audio_benchmark.utils import SUPPORTED_POOLING_MODES
 
 
 class RegressionTask(BaseTask):
@@ -40,11 +40,16 @@ class RegressionTask(BaseTask):
 
         Raises:
             TypeError: If regressor is not an instance of BaseRegressor.
+            ValueError: If pooling is not one of the supported pooling modes.
         """
         super().__init__(name=name)
         if not isinstance(regressor, BaseRegressor):
             raise TypeError(
                 f"regressor must be an instantiated BaseRegressor instance, got {type(regressor).__name__}."
+            )
+        if pooling not in SUPPORTED_POOLING_MODES:
+            raise ValueError(
+                f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
             )
 
         self.regressor = regressor
@@ -58,8 +63,16 @@ class RegressionTask(BaseTask):
         """Verify that the dataset metadata contains the expected target_key."""
         validate_dataset(dataset, required_metadata_keys=[self.target_key])
 
+    def get_extraction_pooling(self) -> str | None:
+        """Return pooling mode unless the regressor consumes unpooled sequences."""
+        if getattr(self.regressor, "accepts_sequence", False):
+            return None
+        return self.pooling
+
     def pool_representations(self, representations: torch.Tensor) -> torch.Tensor:
         """Pool sequence representations (N, T', C') into clip-level features (N, C')."""
+        if representations.ndim == 2:
+            return representations
         return self.apply_pooling(representations, self.pooling)
 
     def _extract_targets(
@@ -89,14 +102,7 @@ class RegressionTask(BaseTask):
         split_name: str,
     ) -> torch.Tensor:
         """Validate split lengths and return float32 target tensor."""
-        if len(representations) != len(metadata):
-            raise TaskError(
-                f"Length mismatch: {len(representations)} {split_name} representations vs "
-                f"{len(metadata)} {split_name} metadata entries."
-            )
-        if len(representations) == 0:
-            raise TaskError(f"No {split_name} representations provided for evaluation.")
-
+        self._validate_split_lengths(representations, metadata, split_name)
         raw_targets = self._extract_targets(
             metadata, prefix=f"{split_name.capitalize()} sample"
         )
@@ -177,35 +183,17 @@ class RegressionTask(BaseTask):
         Returns:
             dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
         """
-        if not isinstance(dataset, Dataset):
-            raise TypeError(
-                f"dataset must be an instance of Dataset, got {type(dataset).__name__}."
-            )
-        if testset is not None and not isinstance(testset, Dataset):
-            raise TypeError(
-                f"testset must be an instance of Dataset, got {type(testset).__name__}."
-            )
-        self.validate_dataset(dataset)
-        if testset is not None:
-            self.validate_dataset(testset)
-
-        train_metadata = self.extract_metadata(dataset)
-        test_metadata = (
-            self.extract_metadata(testset) if testset is not None else train_metadata
+        train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
+        y_train = np.array(self._extract_targets(train_metadata), dtype=np.float32)
+        y_test = (
+            np.array(self._extract_targets(test_metadata), dtype=np.float32)
+            if testset is not None
+            else y_train
         )
 
-        y_train = np.array(self._extract_targets(train_metadata), dtype=np.float32)
-        y_test = np.array(self._extract_targets(test_metadata), dtype=np.float32)
-
-        train_mean = float(np.mean(y_train))
-        y_pred_baseline = np.full_like(y_test, train_mean)
-
-        baseline_mse = float(mean_squared_error(y_test, y_pred_baseline))
-        try:
-            baseline_r2 = float(r2_score(y_test, y_pred_baseline))
-        except (ValueError, ZeroDivisionError):
-            baseline_r2 = 0.0
-
+        baseline = compute_regression_baseline(
+            y_train, y_test, self.metric, self.m_min, self.m_max
+        )
         return {
             "task": self.name,
             "total_samples": len(train_metadata)
@@ -215,16 +203,7 @@ class RegressionTask(BaseTask):
             "target_key": self.target_key,
             "target_min": float(np.min(y_train)),
             "target_max": float(np.max(y_train)),
-            "target_mean": train_mean,
+            "target_mean": float(np.mean(y_train)),
             "target_std": float(np.std(y_train)),
-            "baseline_strategy": "mean_predictor",
-            "baseline_metric": self.metric,
-            "baseline_value": baseline_r2,
-            "baseline_normalized_value": self.normalize_metric(
-                baseline_r2, self.m_min, self.m_max
-            ),
-            "baseline_r2": baseline_r2,
-            "baseline_mse": baseline_mse,
-            "baseline_rmse": float(np.sqrt(baseline_mse)),
-            "baseline_mae": float(mean_absolute_error(y_test, y_pred_baseline)),
+            **baseline,
         }

@@ -37,7 +37,7 @@ class PTDBTUGDataset(Dataset):
         """Initialize PTDBTUGDataset."""
         if split not in ("train", "val"):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
-        if not isinstance(num_bins, int) or num_bins <= 0:
+        if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins <= 0:
             raise ValueError(f"num_bins must be a positive integer, got {num_bins!r}")
 
         super().__init__()

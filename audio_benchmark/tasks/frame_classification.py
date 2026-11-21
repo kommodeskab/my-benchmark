@@ -1,19 +1,20 @@
 """Frame-level audio classification task."""
 
 import time
-from collections import Counter
 from typing import Any
 
-import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, f1_score
-from sklearn.preprocessing import LabelEncoder
 from torch.utils.data import Dataset
 
 from audio_benchmark.classifiers.models import BaseClassifier
 from audio_benchmark.dataset import parse_dataset_item, validate_dataset
 from audio_benchmark.exceptions import InvalidDatasetError, TaskError
-from audio_benchmark.tasks.base import BaseTask
+from audio_benchmark.tasks.base import (
+    BaseTask,
+    compute_classification_baseline,
+    encode_classification_labels,
+    fit_label_encoder,
+)
 from audio_benchmark.tasks.downsampling import (
     align_features_to_targets,
     parse_frame_targets,
@@ -77,47 +78,65 @@ class FrameClassificationTask(BaseTask):
         split_name: str,
     ) -> tuple[torch.Tensor, list[Any]]:
         """Align representations to frame targets and filter ignored labels for a split."""
-        if len(representations) != len(metadata):
-            raise TaskError(
-                f"Length mismatch: {len(representations)} {split_name} representations vs "
-                f"{len(metadata)} {split_name} metadata entries."
-            )
-        if len(representations) == 0:
-            raise TaskError(f"No {split_name} representations provided for evaluation.")
+        self._validate_split_lengths(representations, metadata, split_name)
+        prefix = f"{split_name.capitalize()} sample"
 
-        aligned_list: list[torch.Tensor] = []
+        clip_specs: list[tuple[int, int, list[bool] | None]] = []
         flat_labels: list[Any] = []
         for idx, meta in enumerate(metadata):
             if self.label_key not in meta:
                 raise InvalidDatasetError(
-                    f"{split_name.capitalize()} sample at index {idx} metadata does not contain '{self.label_key}'."
+                    f"{prefix} at index {idx} metadata does not contain '{self.label_key}'."
                 )
             raw_labels = parse_frame_targets(
                 meta[self.label_key], key_name=self.label_key
             )
-            clip_reps = representations[idx]
-            if "rep_length" in meta:
-                clip_reps = clip_reps[: int(meta["rep_length"])]
-            aligned_list.append(
-                align_features_to_targets(
-                    representations=clip_reps,
-                    target_len=len(raw_labels),
-                )
-            )
+            target_len = len(raw_labels)
+            mask: list[bool] | None = None
+            if self.ignore_label is not None:
+                mask = [lbl != self.ignore_label for lbl in raw_labels]
+                if not any(mask):
+                    continue
+                if all(mask):
+                    mask = None
+                else:
+                    raw_labels = [
+                        lbl for lbl, keep in zip(raw_labels, mask, strict=True) if keep
+                    ]
+            clip_specs.append((idx, target_len, mask))
             flat_labels.extend(raw_labels)
 
-        X = torch.cat(aligned_list, dim=0)
-        if self.ignore_label is not None:
-            mask = [lbl != self.ignore_label for lbl in flat_labels]
-            X = X[torch.tensor(mask, dtype=torch.bool)]
-            flat_labels = [
-                lbl for lbl, keep in zip(flat_labels, mask, strict=False) if keep
-            ]
-            if not flat_labels:
-                raise TaskError(
-                    f"No valid frames remaining after filtering ignore_label={self.ignore_label!r}."
-                )
+        if self.ignore_label is not None and not flat_labels:
+            raise TaskError(
+                f"No valid frames remaining after filtering ignore_label={self.ignore_label!r}."
+            )
 
+        # Pre-allocate once after counting valid frames to avoid doubling peak RAM during torch.cat.
+        X: torch.Tensor | None = None
+        offset = 0
+        for idx, target_len, mask in clip_specs:
+            clip_reps = representations[idx]
+            if "rep_length" in metadata[idx]:
+                clip_reps = clip_reps[: int(metadata[idx]["rep_length"])]
+            aligned_clip = align_features_to_targets(
+                representations=clip_reps,
+                target_len=target_len,
+            )
+            if mask is not None:
+                aligned_clip = aligned_clip[
+                    torch.tensor(mask, dtype=torch.bool, device=aligned_clip.device)
+                ]
+            if X is None:
+                X = torch.empty(
+                    (len(flat_labels), aligned_clip.shape[-1]),
+                    dtype=aligned_clip.dtype,
+                    device=aligned_clip.device,
+                )
+            end = offset + aligned_clip.shape[0]
+            X[offset:end] = aligned_clip
+            offset = end
+
+        assert X is not None
         return X, flat_labels
 
     def _extract_filtered_labels(self, metadata: list[dict[str, Any]]) -> list[Any]:
@@ -162,17 +181,9 @@ class FrameClassificationTask(BaseTask):
         X_test, test_flat = self._prepare_split(
             test_representations, test_metadata, "test"
         )
-
-        encoder = LabelEncoder()
-        encoder.fit(train_flat + test_flat)
-        num_classes = len(encoder.classes_)
-        if num_classes < 2:
-            raise TaskError(
-                f"Frame classification requires at least 2 distinct classes, but found {num_classes}."
-            )
-
-        y_train = torch.as_tensor(encoder.transform(train_flat), dtype=torch.long)
-        y_test = torch.as_tensor(encoder.transform(test_flat), dtype=torch.long)
+        _, y_train, y_test = encode_classification_labels(
+            train_flat, test_flat, "Frame classification"
+        )
 
         start_time = time.perf_counter()
         self.classifier.fit(X_train, y_train)
@@ -211,57 +222,30 @@ class FrameClassificationTask(BaseTask):
         Returns:
             dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
         """
-        if not isinstance(dataset, Dataset):
-            raise TypeError(
-                f"dataset must be an instance of Dataset, got {type(dataset).__name__}."
-            )
-        if testset is not None and not isinstance(testset, Dataset):
-            raise TypeError(
-                f"testset must be an instance of Dataset, got {type(testset).__name__}."
-            )
-        self.validate_dataset(dataset)
-        if testset is not None:
-            self.validate_dataset(testset)
-
-        train_metadata = self.extract_metadata(dataset)
-        test_metadata = (
-            self.extract_metadata(testset) if testset is not None else train_metadata
+        train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
+        train_labels = self._extract_filtered_labels(train_metadata)
+        test_labels = (
+            self._extract_filtered_labels(test_metadata)
+            if testset is not None
+            else train_labels
         )
 
-        train_labels = self._extract_filtered_labels(train_metadata)
-        test_labels = self._extract_filtered_labels(test_metadata)
-        all_labels = train_labels + (test_labels if testset is not None else [])
-
-        encoder = LabelEncoder()
-        encoder.fit(all_labels)
-        classes = [str(c) for c in encoder.classes_]
-        num_classes = len(classes)
-        if num_classes < 2:
-            raise TaskError(
-                f"Frame classification requires at least 2 distinct classes, but found {num_classes}."
-            )
-
+        all_labels = train_labels + test_labels if testset is not None else train_labels
+        encoder = fit_label_encoder(all_labels, "Frame classification")
+        train_counts, baseline = compute_classification_baseline(
+            train_labels,
+            test_labels,
+            encoder,
+            self.metric,
+            self.m_min,
+            self.m_max,
+        )
         frame_len_sample = len(
             parse_frame_targets(
                 train_metadata[0][self.label_key], key_name=self.label_key
             )
         )
-        train_counts = Counter(train_labels)
-        class_counts = {str(c): int(cnt) for c, cnt in train_counts.items()}
-        majority_raw = train_counts.most_common(1)[0][0]
-
-        y_test_encoded = encoder.transform(test_labels)
-        y_pred_baseline = np.full_like(
-            y_test_encoded, encoder.transform([majority_raw])[0]
-        )
-
-        baseline_accuracy = float(accuracy_score(y_test_encoded, y_pred_baseline))
-        baseline_macro_f1 = float(
-            f1_score(y_test_encoded, y_pred_baseline, average="macro", zero_division=0)
-        )
-        baseline_micro_f1 = float(
-            f1_score(y_test_encoded, y_pred_baseline, average="micro", zero_division=0)
-        )
+        classes = [str(c) for c in encoder.classes_]
 
         return {
             "task": self.name,
@@ -274,18 +258,8 @@ class FrameClassificationTask(BaseTask):
             + (len(test_labels) if testset is not None else 0),
             "train_frames": len(train_labels),
             "test_frames": len(test_labels) if testset is not None else 0,
-            "num_classes": int(num_classes),
+            "num_classes": len(classes),
             "classes": classes,
-            "class_counts": class_counts,
-            "majority_class": str(majority_raw),
-            "baseline_strategy": "majority_class",
-            "baseline_metric": self.metric,
-            "baseline_value": baseline_accuracy,
-            "baseline_normalized_value": self.normalize_metric(
-                baseline_accuracy, self.m_min, self.m_max
-            ),
-            "baseline_accuracy": baseline_accuracy,
-            "baseline_macro_f1": baseline_macro_f1,
-            "baseline_micro_f1": baseline_micro_f1,
-            "chance_level": float(1.0 / num_classes),
+            "class_counts": {str(c): int(cnt) for c, cnt in train_counts.items()},
+            **baseline,
         }

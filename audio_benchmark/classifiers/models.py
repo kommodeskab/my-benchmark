@@ -2,7 +2,6 @@
 
 from abc import ABC, abstractmethod
 
-import numpy as np
 import torch
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
 from sklearn.metrics import accuracy_score, f1_score
@@ -11,9 +10,13 @@ from sklearn.preprocessing import StandardScaler
 from torch import nn
 
 from audio_benchmark.utils import (
-    PositionalEncoding,
+    TorchMLP,
+    TorchTransformerEncoder,
+    fit_feature_scaler,
+    predict_torch_model,
     resolve_device,
     train_torch_model,
+    transform_features_numpy,
 )
 
 
@@ -56,14 +59,14 @@ class BaseClassifier(ABC):
         y_test_np = y_test.detach().cpu().numpy()
         y_pred = self.predict(X_test).detach().cpu().numpy()
 
-        acc = float(accuracy_score(y_test_np, y_pred))
-        macro_f1 = float(f1_score(y_test_np, y_pred, average="macro", zero_division=0))
-        micro_f1 = float(f1_score(y_test_np, y_pred, average="micro", zero_division=0))
-
         return {
-            "accuracy": acc,
-            "macro_f1": macro_f1,
-            "micro_f1": micro_f1,
+            "accuracy": float(accuracy_score(y_test_np, y_pred)),
+            "macro_f1": float(
+                f1_score(y_test_np, y_pred, average="macro", zero_division=0)
+            ),
+            "micro_f1": float(
+                f1_score(y_test_np, y_pred, average="micro", zero_division=0)
+            ),
         }
 
 
@@ -95,7 +98,9 @@ class LinearBenchmarkClassifier(BaseClassifier):
         norm_type = str(model_type).lower().strip()
         if norm_type == "ridge":
             self.model_type = "ridge"
-            self.model = RidgeClassifier(random_state=random_state)
+            self.model: LogisticRegression | RidgeClassifier = RidgeClassifier(
+                random_state=random_state
+            )
         elif norm_type == "logistic":
             self.model_type = "logistic"
             self.model = LogisticRegression(
@@ -116,13 +121,9 @@ class LinearBenchmarkClassifier(BaseClassifier):
         Returns:
             LinearBenchmarkClassifier: Fitted classifier instance.
         """
-        X_np = X.detach().cpu().numpy()
+        self.scaler = fit_feature_scaler(X) if self.normalize_features else None
+        X_np = transform_features_numpy(X, self.scaler)
         y_np = y.detach().cpu().numpy().ravel()
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = self.scaler.fit_transform(X_np).astype(np.float32)
-        else:
-            self.scaler = None
         self.model.fit(X_np, y_np)
         return self
 
@@ -135,9 +136,7 @@ class LinearBenchmarkClassifier(BaseClassifier):
         Returns:
             torch.Tensor: Predicted class labels of shape (N,).
         """
-        X_np = X.detach().cpu().numpy()
-        if self.scaler is not None:
-            X_np = self.scaler.transform(X_np).astype(np.float32)
+        X_np = transform_features_numpy(X, self.scaler)
         return torch.as_tensor(self.model.predict(X_np))
 
     def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
@@ -148,15 +147,16 @@ class LinearBenchmarkClassifier(BaseClassifier):
 
         Returns:
             torch.Tensor: Predicted class probabilities of shape (N, num_classes).
+
+        Raises:
+            AttributeError: If the underlying linear model does not support predict_proba.
         """
-        if hasattr(self.model, "predict_proba"):
-            X_np = X.detach().cpu().numpy()
-            if self.scaler is not None:
-                X_np = self.scaler.transform(X_np).astype(np.float32)
-            return torch.as_tensor(self.model.predict_proba(X_np))
-        raise AttributeError(
-            f"{self.model.__class__.__name__} does not support predict_proba."
-        )
+        if not hasattr(self.model, "predict_proba"):
+            raise AttributeError(
+                f"{self.model.__class__.__name__} does not support predict_proba."
+            )
+        X_np = transform_features_numpy(X, self.scaler)
+        return torch.as_tensor(self.model.predict_proba(X_np))
 
 
 class KNNBenchmarkClassifier(BaseClassifier):
@@ -195,19 +195,10 @@ class KNNBenchmarkClassifier(BaseClassifier):
         Returns:
             KNNBenchmarkClassifier: Fitted classifier instance.
         """
-        X_np = X.detach().cpu().numpy()
-        y_np = y.detach().cpu().numpy()
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = self.scaler.fit_transform(X_np).astype(np.float32)
-        else:
-            self.scaler = None
-        # Adjust n_neighbors if dataset has fewer samples than n_neighbors
-        effective_k = min(self.n_neighbors, len(X_np))
-        if effective_k != self.n_neighbors:
-            self.model = KNeighborsClassifier(
-                n_neighbors=effective_k, metric=self.metric, weights=self.weights
-            )
+        self.scaler = fit_feature_scaler(X) if self.normalize_features else None
+        X_np = transform_features_numpy(X, self.scaler)
+        y_np = y.detach().cpu().numpy().ravel()
+        self.model.n_neighbors = min(self.n_neighbors, len(X_np))
         self.model.fit(X_np, y_np)
         return self
 
@@ -220,55 +211,8 @@ class KNNBenchmarkClassifier(BaseClassifier):
         Returns:
             torch.Tensor: Predicted class labels of shape (N,).
         """
-        X_np = X.detach().cpu().numpy()
-        if self.scaler is not None:
-            X_np = self.scaler.transform(X_np).astype(np.float32)
+        X_np = transform_features_numpy(X, self.scaler)
         return torch.as_tensor(self.model.predict(X_np))
-
-
-class _TorchMLP(nn.Module):
-    """Multi-Layer Perceptron for classification.
-
-    Args:
-        in_dim: Input feature dimension.
-        hidden_dim: Number of hidden units per layer (default: 1024).
-        num_classes: Number of target output classes.
-        dropout: Dropout rate applied after each hidden layer.
-        num_layers: Number of hidden layers (default: 1).
-    """
-
-    def __init__(
-        self,
-        in_dim: int,
-        hidden_dim: int = 1024,
-        num_classes: int = 2,
-        dropout: float = 0.1,
-        num_layers: int = 1,
-    ):
-        super().__init__()
-        if num_layers < 0:
-            raise ValueError(f"num_layers must be non-negative, got {num_layers}.")
-        self.num_layers = num_layers
-        layers: list[nn.Module] = []
-        cur_dim = in_dim
-        for _ in range(num_layers):
-            layers.append(nn.Linear(cur_dim, hidden_dim))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout))
-            cur_dim = hidden_dim
-        layers.append(nn.Linear(cur_dim, num_classes))
-        self.net = nn.Sequential(*layers)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-
-        Args:
-            x: Input tensor of shape (B, in_dim).
-
-        Returns:
-            torch.Tensor: Class logits of shape (B, num_classes).
-        """
-        return self.net(x)
 
 
 class MLPBenchmarkClassifier(BaseClassifier):
@@ -296,7 +240,7 @@ class MLPBenchmarkClassifier(BaseClassifier):
         epochs: int = 30,
         batch_size: int = 32,
         weight_decay: float = 1e-4,
-        device: str = "auto",
+        device: str | torch.device = "auto",
         show_progress: bool = True,
         normalize_features: bool = True,
     ):
@@ -309,12 +253,11 @@ class MLPBenchmarkClassifier(BaseClassifier):
         self.epochs = epochs
         self.batch_size = batch_size
         self.weight_decay = weight_decay
-        self.device_str = device
+        self.device = resolve_device(device)
         self.show_progress = show_progress
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
-        self.model: _TorchMLP | None = None
-        self.device = resolve_device(device)
+        self.model: TorchMLP | None = None
 
     def fit(self, X: torch.Tensor, y: torch.Tensor) -> "MLPBenchmarkClassifier":
         """Train the MLP classifier on features X and labels y.
@@ -326,25 +269,16 @@ class MLPBenchmarkClassifier(BaseClassifier):
         Returns:
             MLPBenchmarkClassifier: Fitted classifier instance.
         """
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = self.scaler.fit_transform(X.detach().cpu().numpy()).astype(
-                np.float32
-            )
-            X_t = torch.as_tensor(X_np, dtype=torch.float32)
-        else:
-            self.scaler = None
-            X_t = X.detach().to(dtype=torch.float32)
-
+        X_t = X.detach()
         y_t = y.detach().to(dtype=torch.long)
+        self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
 
         in_dim = X_t.shape[1]
         num_classes = int(y_t.max().item()) + 1
-
-        self.model = _TorchMLP(
+        self.model = TorchMLP(
             in_dim=in_dim,
+            out_dim=num_classes,
             hidden_dim=self.hidden_dim,
-            num_classes=num_classes,
             dropout=self.dropout,
             num_layers=self.num_layers,
         ).to(self.device)
@@ -361,6 +295,7 @@ class MLPBenchmarkClassifier(BaseClassifier):
             device=self.device,
             show_progress=self.show_progress,
             desc="Training MLPClassifier",
+            scaler=self.scaler,
         )
         return self
 
@@ -372,91 +307,22 @@ class MLPBenchmarkClassifier(BaseClassifier):
 
         Returns:
             torch.Tensor: Predicted class labels of shape (N,).
+
+        Raises:
+            RuntimeError: If the classifier has not been fitted yet.
         """
         if self.model is None:
             raise RuntimeError("Classifier has not been fitted yet.")
-
-        if self.scaler is not None:
-            X_np = self.scaler.transform(X.detach().cpu().numpy()).astype(np.float32)
-            X_t = torch.as_tensor(X_np, dtype=torch.float32).to(self.device)
-        else:
-            X_t = X.detach().to(device=self.device, dtype=torch.float32)
-
-        self.model.eval()
-        with torch.inference_mode():
-            logits = self.model(X_t)
-            preds = logits.argmax(dim=-1).cpu()
-        return preds
-
-
-class _TorchTransformerClassifier(nn.Module):
-    """Non-causal Transformer Encoder classifier.
-
-    Args:
-        in_dim: Input representation feature dimension per frame.
-        num_classes: Number of target output classes.
-        d_model: Embedding dimension of the transformer encoder.
-        nhead: Number of attention heads in multi-head attention.
-        num_layers: Number of transformer encoder layers.
-        dim_feedforward: Dimension of the feedforward network model.
-        dropout: Dropout probability.
-        aggregation: Aggregation strategy over time ('cls' token or 'mean' pooling).
-    """
-
-    def __init__(
-        self,
-        in_dim: int,
-        num_classes: int,
-        d_model: int = 64,
-        nhead: int = 4,
-        num_layers: int = 2,
-        dim_feedforward: int = 128,
-        dropout: float = 0.1,
-        aggregation: str = "cls",
-    ):
-        super().__init__()
-        self.aggregation = aggregation
-        self.d_model = d_model
-        if in_dim != d_model:
-            self.proj = nn.Linear(in_dim, d_model)
-        else:
-            self.proj = nn.Identity()
-
-        if aggregation == "cls":
-            self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
-            nn.init.trunc_normal_(self.cls_token, std=0.02)
-        else:
-            self.cls_token = None
-
-        self.pos_encoder = PositionalEncoding(d_model=d_model)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=dim_feedforward,
-            dropout=dropout,
-            batch_first=True,
+        if X.shape[0] == 0:
+            return torch.empty(0, dtype=torch.long)
+        logits = predict_torch_model(
+            model=self.model,
+            X=X.detach(),
+            batch_size=self.batch_size,
+            device=self.device,
+            scaler=self.scaler,
         )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Linear(d_model, num_classes)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-
-        Args:
-            x: Input sequence tensor of shape (B, T, in_dim).
-
-        Returns:
-            torch.Tensor: Class logits of shape (B, num_classes).
-        """
-        # x is (B, T, in_dim)
-        h = self.proj(x)
-        if self.aggregation == "cls":
-            cls = self.cls_token.expand(x.size(0), -1, -1)
-            h = torch.cat([cls, h], dim=1)
-        h = self.pos_encoder(h)
-        out = self.encoder(h)
-        rep = out[:, 0] if self.aggregation == "cls" else out.mean(dim=1)
-        return self.head(rep)
+        return logits.argmax(dim=-1)
 
 
 class TransformerBenchmarkClassifier(BaseClassifier):
@@ -477,6 +343,8 @@ class TransformerBenchmarkClassifier(BaseClassifier):
         batch_size: Batch size for training DataLoader.
         weight_decay: L2 penalty for Adam optimizer.
         device: Device to use for training and inference ('auto', 'cpu', 'cuda').
+        show_progress: Whether to display a tqdm progress bar during training.
+        normalize_features: Whether to standardize input features to zero mean and unit variance.
     """
 
     accepts_sequence: bool = True
@@ -493,7 +361,7 @@ class TransformerBenchmarkClassifier(BaseClassifier):
         epochs: int = 25,
         batch_size: int = 16,
         weight_decay: float = 1e-4,
-        device: str = "auto",
+        device: str | torch.device = "auto",
         show_progress: bool = True,
         normalize_features: bool = True,
     ):
@@ -516,12 +384,11 @@ class TransformerBenchmarkClassifier(BaseClassifier):
         self.epochs = epochs
         self.batch_size = batch_size
         self.weight_decay = weight_decay
-        self.device_str = device
+        self.device = resolve_device(device)
         self.show_progress = show_progress
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
-        self.model: _TorchTransformerClassifier | None = None
-        self.device = resolve_device(device)
+        self.model: TorchTransformerEncoder | None = None
 
     def fit(self, X: torch.Tensor, y: torch.Tensor) -> "TransformerBenchmarkClassifier":
         """Train the transformer classifier on representation sequences X and labels y.
@@ -533,29 +400,17 @@ class TransformerBenchmarkClassifier(BaseClassifier):
         Returns:
             TransformerBenchmarkClassifier: Fitted classifier instance.
         """
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = X.detach().cpu().numpy()
-            orig_shape = X_np.shape
-            X_flat = X_np.reshape(-1, orig_shape[-1])
-            X_np = (
-                self.scaler.fit_transform(X_flat).astype(np.float32).reshape(orig_shape)
-            )
-            X_t = torch.as_tensor(X_np, dtype=torch.float32)
-        else:
-            self.scaler = None
-            X_t = X.detach().to(dtype=torch.float32)
-
+        X_t = X.detach()
         if X_t.ndim == 2:
             X_t = X_t.unsqueeze(1)
         y_t = y.detach().to(dtype=torch.long)
+        self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
 
         in_dim = X_t.shape[-1]
         num_classes = int(y_t.max().item()) + 1
-
-        self.model = _TorchTransformerClassifier(
+        self.model = TorchTransformerEncoder(
             in_dim=in_dim,
-            num_classes=num_classes,
+            out_dim=num_classes,
             d_model=self.d_model,
             nhead=self.nhead,
             num_layers=self.num_layers,
@@ -576,6 +431,7 @@ class TransformerBenchmarkClassifier(BaseClassifier):
             device=self.device,
             show_progress=self.show_progress,
             desc="Training TransformerClassifier",
+            scaler=self.scaler,
         )
         return self
 
@@ -587,25 +443,22 @@ class TransformerBenchmarkClassifier(BaseClassifier):
 
         Returns:
             torch.Tensor: Predicted class labels of shape (N,).
+
+        Raises:
+            RuntimeError: If the classifier has not been fitted yet.
         """
         if self.model is None:
             raise RuntimeError("Classifier has not been fitted yet.")
-
-        if self.scaler is not None:
-            X_np = X.detach().cpu().numpy()
-            orig_shape = X_np.shape
-            X_flat = X_np.reshape(-1, orig_shape[-1])
-            X_np = self.scaler.transform(X_flat).astype(np.float32).reshape(orig_shape)
-            X_t = torch.as_tensor(X_np, dtype=torch.float32)
-        else:
-            X_t = X.detach().to(dtype=torch.float32)
-
+        if X.shape[0] == 0:
+            return torch.empty(0, dtype=torch.long)
+        X_t = X.detach()
         if X_t.ndim == 2:
             X_t = X_t.unsqueeze(1)
-        X_t = X_t.to(self.device)
-
-        self.model.eval()
-        with torch.inference_mode():
-            logits = self.model(X_t)
-            preds = logits.argmax(dim=-1).cpu()
-        return preds
+        logits = predict_torch_model(
+            model=self.model,
+            X=X_t,
+            batch_size=self.batch_size,
+            device=self.device,
+            scaler=self.scaler,
+        )
+        return logits.argmax(dim=-1)

@@ -72,20 +72,18 @@ class TIMITDataset(Dataset):
         ).unsqueeze(0)
         sample_rate = int(sample["audio"]["sampling_rate"])
 
-        text = sample["words"]
-        phonemes = sample["phonemes"]
-        speech_start = float(sample["words"]["start"][0]) / sample_rate
-        speech_end = float(sample["words"]["end"][-1]) / sample_rate
-        speech_duration = speech_end - speech_start
+        words = sample["words"]
+        speech_start = float(words["start"][0]) / sample_rate
+        speech_end = float(words["end"][-1]) / sample_rate
 
         metadata = {
             "dialect_region": sample["dialect_region"],
             "speaker_id": sample["speaker_id"],
-            "text": text["text"],
-            "phonemes": phonemes["text"],
+            "text": words["text"],
+            "phonemes": sample["phonemes"]["text"],
             "speech_start": speech_start,
             "speech_end": speech_end,
-            "speech_duration": speech_duration,
+            "speech_duration": speech_end - speech_start,
         }
 
         return {

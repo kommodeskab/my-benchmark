@@ -5,13 +5,12 @@ from typing import Any
 
 import numpy as np
 import torch
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from torch.utils.data import Dataset
 
 from audio_benchmark.dataset import parse_dataset_item, validate_dataset
 from audio_benchmark.exceptions import InvalidDatasetError, TaskError
 from audio_benchmark.regressors.models import BaseRegressor
-from audio_benchmark.tasks.base import BaseTask
+from audio_benchmark.tasks.base import BaseTask, compute_regression_baseline
 from audio_benchmark.tasks.downsampling import (
     align_features_to_targets,
     parse_frame_targets,
@@ -104,31 +103,40 @@ class FrameRegressionTask(BaseTask):
         split_name: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Align representations to frame targets for a split."""
-        if len(representations) != len(metadata):
-            raise TaskError(
-                f"Length mismatch: {len(representations)} {split_name} representations vs "
-                f"{len(metadata)} {split_name} metadata entries."
-            )
-        if len(representations) == 0:
-            raise TaskError(f"No {split_name} representations provided for evaluation.")
+        self._validate_split_lengths(representations, metadata, split_name)
 
         prefix = f"{split_name.capitalize()} sample"
-        aligned_list: list[torch.Tensor] = []
+        clip_lengths: list[int] = []
         flat_targets: list[float] = []
         for idx, meta in enumerate(metadata):
             clip_targets = self._parse_clip_targets(meta, idx, prefix=prefix)
+            clip_lengths.append(len(clip_targets))
+            flat_targets.extend(clip_targets)
+
+        # Pre-allocate once after counting frames to avoid doubling peak RAM during torch.cat.
+        X: torch.Tensor | None = None
+        offset = 0
+        for idx, (meta, target_len) in enumerate(
+            zip(metadata, clip_lengths, strict=True)
+        ):
             clip_reps = representations[idx]
             if "rep_length" in meta:
                 clip_reps = clip_reps[: int(meta["rep_length"])]
-            aligned_list.append(
-                align_features_to_targets(
-                    representations=clip_reps,
-                    target_len=len(clip_targets),
-                )
+            aligned_clip = align_features_to_targets(
+                representations=clip_reps,
+                target_len=target_len,
             )
-            flat_targets.extend(clip_targets)
+            if X is None:
+                X = torch.empty(
+                    (len(flat_targets), aligned_clip.shape[-1]),
+                    dtype=aligned_clip.dtype,
+                    device=aligned_clip.device,
+                )
+            end = offset + target_len
+            X[offset:end] = aligned_clip
+            offset = end
 
-        X = torch.cat(aligned_list, dim=0)
+        assert X is not None
         y = torch.as_tensor(flat_targets, dtype=torch.float32)
         return X, y
 
@@ -200,33 +208,22 @@ class FrameRegressionTask(BaseTask):
         Returns:
             dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
         """
-        if not isinstance(dataset, Dataset):
-            raise TypeError(
-                f"dataset must be an instance of Dataset, got {type(dataset).__name__}."
-            )
-        if testset is not None and not isinstance(testset, Dataset):
-            raise TypeError(
-                f"testset must be an instance of Dataset, got {type(testset).__name__}."
-            )
-        self.validate_dataset(dataset)
-        if testset is not None:
-            self.validate_dataset(testset)
-
-        train_metadata = self.extract_metadata(dataset)
-        test_metadata = (
-            self.extract_metadata(testset) if testset is not None else train_metadata
-        )
+        train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
 
         train_targets = [
             t
             for idx, meta in enumerate(train_metadata)
             for t in self._parse_clip_targets(meta, idx)
         ]
-        test_targets = [
-            t
-            for idx, meta in enumerate(test_metadata)
-            for t in self._parse_clip_targets(meta, idx)
-        ]
+        test_targets = (
+            [
+                t
+                for idx, meta in enumerate(test_metadata)
+                for t in self._parse_clip_targets(meta, idx)
+            ]
+            if testset is not None
+            else train_targets
+        )
 
         train_targets_np = np.array(train_targets, dtype=np.float32)
         test_targets_np = np.array(test_targets, dtype=np.float32)
@@ -235,22 +232,15 @@ class FrameRegressionTask(BaseTask):
             if testset is not None
             else train_targets_np
         )
-
         frame_len_sample = len(
             parse_frame_targets(
                 train_metadata[0][self.target_key],
                 key_name=self.target_key,
             )
         )
-
-        train_mean = float(np.mean(train_targets_np))
-        y_pred_baseline = np.full_like(test_targets_np, train_mean)
-
-        baseline_mse = float(mean_squared_error(test_targets_np, y_pred_baseline))
-        try:
-            baseline_r2 = float(r2_score(test_targets_np, y_pred_baseline))
-        except (ValueError, ZeroDivisionError):
-            baseline_r2 = 0.0
+        baseline = compute_regression_baseline(
+            train_targets_np, test_targets_np, self.metric, self.m_min, self.m_max
+        )
 
         return {
             "task": self.name,
@@ -268,16 +258,5 @@ class FrameRegressionTask(BaseTask):
             "target_max": float(np.max(all_targets)),
             "target_mean": float(np.mean(all_targets)),
             "target_std": float(np.std(all_targets)),
-            "baseline_strategy": "mean_predictor",
-            "baseline_metric": self.metric,
-            "baseline_value": baseline_r2,
-            "baseline_normalized_value": self.normalize_metric(
-                baseline_r2, self.m_min, self.m_max
-            ),
-            "baseline_r2": baseline_r2,
-            "baseline_mse": baseline_mse,
-            "baseline_rmse": float(np.sqrt(baseline_mse)),
-            "baseline_mae": float(
-                mean_absolute_error(test_targets_np, y_pred_baseline)
-            ),
+            **baseline,
         }

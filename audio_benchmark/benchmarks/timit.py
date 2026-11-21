@@ -3,7 +3,8 @@
 from pathlib import Path
 
 from audio_benchmark.benchmark import AudioBenchmark
-from audio_benchmark.dataset import BaseDataset, deterministic_random_subset
+from audio_benchmark.benchmarks._common import prepare_benchmark_datasets
+from audio_benchmark.dataset import validate_subset_args
 from audio_benchmark.datasets.timit import TIMITDataset
 from audio_benchmark.regressors.models import TransformerBenchmarkRegressor
 from audio_benchmark.tasks.regression import RegressionTask
@@ -39,48 +40,25 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
         enable_cache: bool = True,
     ) -> None:
         """Initialize TIMITSpeechDurationRegressionBenchmark."""
-        if max_size is not None and (not isinstance(max_size, int) or max_size <= 0):
-            raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
-        if not isinstance(seed, int):
-            raise TypeError(f"seed must be an integer, got {seed!r}")
-
-        task = RegressionTask(
-            regressor=TransformerBenchmarkRegressor(),
-            target_key="speech_duration",
-        )
-        train_ds = TIMITDataset(
-            split="train",
-            data_dir=data_dir,
-        )
-        test_ds = TIMITDataset(
-            split="test",
-            data_dir=data_dir,
-        )
-
-        train_ds = deterministic_random_subset(train_ds, max_size=max_size, seed=seed)
-        test_ds = deterministic_random_subset(test_ds, max_size=max_size, seed=seed)
-
-        wrapped_train_ds = BaseDataset(
-            dataset=train_ds,
-            dataset_name="TIMIT train (speech_duration)",
-            sample_rate=16000,
+        validate_subset_args(max_size, seed)
+        train_ds, test_ds = prepare_benchmark_datasets(
+            train_dataset=TIMITDataset(split="train", data_dir=data_dir),
+            test_dataset=TIMITDataset(split="test", data_dir=data_dir),
+            train_name="TIMIT train (speech_duration)",
+            test_name="TIMIT test (speech_duration)",
             length=48000,
-            normalize=True,
+            max_size=max_size,
+            seed=seed,
         )
-        wrapped_test_ds = BaseDataset(
-            dataset=test_ds,
-            dataset_name="TIMIT test (speech_duration)",
-            sample_rate=16000,
-            length=48000,
-            normalize=True,
-        )
-
         super().__init__(
-            dataset=wrapped_train_ds,
-            testset=wrapped_test_ds,
-            task=task,
-            dataset_name="TIMIT train (speech_duration)",
-            testset_name="TIMIT test (speech_duration)",
+            dataset=train_ds,
+            testset=test_ds,
+            task=RegressionTask(
+                regressor=TransformerBenchmarkRegressor(),
+                target_key="speech_duration",
+            ),
+            dataset_name=train_ds.dataset_name,
+            testset_name=test_ds.dataset_name,
             cache_dir=cache_dir,
             enable_cache=enable_cache,
         )

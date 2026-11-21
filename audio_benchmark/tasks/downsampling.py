@@ -77,7 +77,11 @@ def align_features_to_targets(
         )
     if representations.shape[0] == 0:
         raise ValueError("representations cannot have temporal length 0.")
-    if not isinstance(target_len, int) or target_len <= 0:
+    if (
+        isinstance(target_len, bool)
+        or not isinstance(target_len, int)
+        or target_len <= 0
+    ):
         raise ValueError(f"target_len must be a positive integer, got {target_len!r}.")
 
     if representations.shape[0] == target_len:

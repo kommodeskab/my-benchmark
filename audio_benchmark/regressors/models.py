@@ -11,10 +11,23 @@ from sklearn.preprocessing import StandardScaler
 from torch import nn
 
 from audio_benchmark.utils import (
-    PositionalEncoding,
+    TorchMLP,
+    TorchTransformerEncoder,
+    fit_feature_scaler,
+    predict_torch_model,
     resolve_device,
     train_torch_model,
+    transform_features_numpy,
 )
+
+
+def _standardize_targets(y: torch.Tensor) -> tuple[torch.Tensor, float, float]:
+    """Standardize 1D regression targets and return (normalized, mean, std)."""
+    y_flat = y.detach().to(dtype=torch.float32).ravel()
+    y_mean = float(y_flat.mean().item())
+    raw_std = float(y_flat.std().item()) if y_flat.numel() > 1 else 0.0
+    y_std = raw_std if raw_std > 1e-8 else 1.0
+    return (y_flat - y_mean) / y_std, y_mean, y_std
 
 
 class BaseRegressor(ABC):
@@ -57,23 +70,19 @@ class BaseRegressor(ABC):
         y_pred = self.predict(X_test).detach().cpu().numpy().ravel()
 
         mse = float(mean_squared_error(y_test_np, y_pred))
-        rmse = float(np.sqrt(mse))
-        mae = float(mean_absolute_error(y_test_np, y_pred))
-        r2 = float(r2_score(y_test_np, y_pred))
-
-        # Compute Pearson correlation r if variance is non-zero
         std_true = np.std(y_test_np)
         std_pred = np.std(y_pred)
-        if std_true > 1e-8 and std_pred > 1e-8:
-            corr = float(np.corrcoef(y_test_np, y_pred)[0, 1])
-        else:
-            corr = 0.0
+        corr = (
+            float(np.corrcoef(y_test_np, y_pred)[0, 1])
+            if std_true > 1e-8 and std_pred > 1e-8
+            else 0.0
+        )
 
         return {
             "mse": mse,
-            "rmse": rmse,
-            "mae": mae,
-            "r2": r2,
+            "rmse": float(np.sqrt(mse)),
+            "mae": float(mean_absolute_error(y_test_np, y_pred)),
+            "r2": float(r2_score(y_test_np, y_pred)),
             "pearson_r": corr,
         }
 
@@ -109,13 +118,9 @@ class LinearBenchmarkRegressor(BaseRegressor):
         Returns:
             LinearBenchmarkRegressor: Fitted regressor instance.
         """
-        X_np = X.detach().cpu().numpy()
+        self.scaler = fit_feature_scaler(X) if self.normalize_features else None
+        X_np = transform_features_numpy(X, self.scaler)
         y_np = y.detach().cpu().numpy().ravel()
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = self.scaler.fit_transform(X_np).astype(np.float32)
-        else:
-            self.scaler = None
         self.model.fit(X_np, y_np)
         return self
 
@@ -128,9 +133,7 @@ class LinearBenchmarkRegressor(BaseRegressor):
         Returns:
             torch.Tensor: Predicted continuous targets of shape (N,).
         """
-        X_np = X.detach().cpu().numpy()
-        if self.scaler is not None:
-            X_np = self.scaler.transform(X_np).astype(np.float32)
+        X_np = transform_features_numpy(X, self.scaler)
         return torch.as_tensor(self.model.predict(X_np))
 
 
@@ -170,18 +173,10 @@ class KNNBenchmarkRegressor(BaseRegressor):
         Returns:
             KNNBenchmarkRegressor: Fitted regressor instance.
         """
-        X_np = X.detach().cpu().numpy()
+        self.scaler = fit_feature_scaler(X) if self.normalize_features else None
+        X_np = transform_features_numpy(X, self.scaler)
         y_np = y.detach().cpu().numpy().ravel()
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = self.scaler.fit_transform(X_np).astype(np.float32)
-        else:
-            self.scaler = None
-        effective_k = min(self.n_neighbors, len(X_np))
-        if effective_k != self.n_neighbors:
-            self.model = KNeighborsRegressor(
-                n_neighbors=effective_k, metric=self.metric, weights=self.weights
-            )
+        self.model.n_neighbors = min(self.n_neighbors, len(X_np))
         self.model.fit(X_np, y_np)
         return self
 
@@ -194,53 +189,8 @@ class KNNBenchmarkRegressor(BaseRegressor):
         Returns:
             torch.Tensor: Predicted continuous targets of shape (N,).
         """
-        X_np = X.detach().cpu().numpy()
-        if self.scaler is not None:
-            X_np = self.scaler.transform(X_np).astype(np.float32)
+        X_np = transform_features_numpy(X, self.scaler)
         return torch.as_tensor(self.model.predict(X_np))
-
-
-class _TorchMLPRegressor(nn.Module):
-    """Multi-Layer Perceptron for regression.
-
-    Args:
-        in_dim: Input feature dimension.
-        hidden_dim: Number of hidden units per layer (default: 1024).
-        dropout: Dropout rate applied after each hidden layer.
-        num_layers: Number of hidden layers (default: 1).
-    """
-
-    def __init__(
-        self,
-        in_dim: int,
-        hidden_dim: int = 1024,
-        dropout: float = 0.1,
-        num_layers: int = 1,
-    ):
-        super().__init__()
-        if num_layers < 0:
-            raise ValueError(f"num_layers must be non-negative, got {num_layers}.")
-        self.num_layers = num_layers
-        layers: list[nn.Module] = []
-        cur_dim = in_dim
-        for _ in range(num_layers):
-            layers.append(nn.Linear(cur_dim, hidden_dim))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout))
-            cur_dim = hidden_dim
-        layers.append(nn.Linear(cur_dim, 1))
-        self.net = nn.Sequential(*layers)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-
-        Args:
-            x: Input tensor of shape (B, in_dim).
-
-        Returns:
-            torch.Tensor: Predicted continuous values of shape (B,).
-        """
-        return self.net(x).squeeze(-1)
 
 
 class MLPBenchmarkRegressor(BaseRegressor):
@@ -268,7 +218,7 @@ class MLPBenchmarkRegressor(BaseRegressor):
         epochs: int = 35,
         batch_size: int = 32,
         weight_decay: float = 1e-4,
-        device: str = "auto",
+        device: str | torch.device = "auto",
         show_progress: bool = True,
         normalize_features: bool = True,
     ):
@@ -285,7 +235,7 @@ class MLPBenchmarkRegressor(BaseRegressor):
         self.show_progress = show_progress
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
-        self.model: _TorchMLPRegressor | None = None
+        self.model: TorchMLP | None = None
         self.y_mean: float = 0.0
         self.y_std: float = 1.0
 
@@ -299,28 +249,17 @@ class MLPBenchmarkRegressor(BaseRegressor):
         Returns:
             MLPBenchmarkRegressor: Fitted regressor instance.
         """
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = self.scaler.fit_transform(X.detach().cpu().numpy()).astype(
-                np.float32
-            )
-            X_t = torch.as_tensor(X_np, dtype=torch.float32)
-        else:
-            self.scaler = None
-            X_t = X.detach().to(dtype=torch.float32)
+        X_t = X.detach()
+        self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
+        y_norm, self.y_mean, self.y_std = _standardize_targets(y)
 
-        y_t = y.detach().to(dtype=torch.float32).ravel()
-
-        self.y_mean = float(y_t.mean().item())
-        self.y_std = float(y_t.std().item()) if float(y_t.std().item()) > 1e-8 else 1.0
-        y_norm = (y_t - self.y_mean) / self.y_std
-
-        in_dim = X_t.shape[1]
-        self.model = _TorchMLPRegressor(
-            in_dim=in_dim,
+        self.model = TorchMLP(
+            in_dim=X_t.shape[1],
+            out_dim=1,
             hidden_dim=self.hidden_dim,
             dropout=self.dropout,
             num_layers=self.num_layers,
+            squeeze_output=True,
         ).to(self.device)
 
         train_torch_model(
@@ -335,6 +274,7 @@ class MLPBenchmarkRegressor(BaseRegressor):
             device=self.device,
             show_progress=self.show_progress,
             desc="Training MLPRegressor",
+            scaler=self.scaler,
         )
         return self
 
@@ -346,88 +286,20 @@ class MLPBenchmarkRegressor(BaseRegressor):
 
         Returns:
             torch.Tensor: Predicted continuous targets of shape (N,).
+
+        Raises:
+            RuntimeError: If the regressor has not been fitted yet.
         """
         if self.model is None:
             raise RuntimeError("Regressor has not been fitted yet.")
-
-        if self.scaler is not None:
-            X_np = self.scaler.transform(X.detach().cpu().numpy()).astype(np.float32)
-            X_t = torch.as_tensor(X_np, dtype=torch.float32).to(self.device)
-        else:
-            X_t = X.detach().to(device=self.device, dtype=torch.float32)
-
-        self.model.eval()
-        with torch.inference_mode():
-            preds = self.model(X_t).cpu()
-        return preds * self.y_std + self.y_mean
-
-
-class _TorchTransformerRegressor(nn.Module):
-    """Non-causal Transformer Encoder regressor.
-
-    Args:
-        in_dim: Input representation feature dimension per frame.
-        d_model: Embedding dimension of the transformer encoder.
-        nhead: Number of attention heads in multi-head attention.
-        num_layers: Number of transformer encoder layers.
-        dim_feedforward: Dimension of the feedforward network model.
-        dropout: Dropout probability.
-        aggregation: Aggregation strategy over time ('cls' token or 'mean' pooling).
-    """
-
-    def __init__(
-        self,
-        in_dim: int,
-        d_model: int = 64,
-        nhead: int = 4,
-        num_layers: int = 2,
-        dim_feedforward: int = 128,
-        dropout: float = 0.1,
-        aggregation: str = "cls",
-    ):
-        super().__init__()
-        self.aggregation = aggregation
-        self.d_model = d_model
-        if in_dim != d_model:
-            self.proj = nn.Linear(in_dim, d_model)
-        else:
-            self.proj = nn.Identity()
-
-        if aggregation == "cls":
-            self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
-            nn.init.trunc_normal_(self.cls_token, std=0.02)
-        else:
-            self.cls_token = None
-
-        self.pos_encoder = PositionalEncoding(d_model=d_model)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=dim_feedforward,
-            dropout=dropout,
-            batch_first=True,
+        preds = predict_torch_model(
+            model=self.model,
+            X=X.detach(),
+            batch_size=self.batch_size,
+            device=self.device,
+            scaler=self.scaler,
         )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Linear(d_model, 1)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-
-        Args:
-            x: Input sequence tensor of shape (B, T, in_dim).
-
-        Returns:
-            torch.Tensor: Predicted continuous values of shape (B,).
-        """
-        # x is (B, T, in_dim)
-        h = self.proj(x)
-        if self.aggregation == "cls":
-            cls = self.cls_token.expand(x.size(0), -1, -1)
-            h = torch.cat([cls, h], dim=1)
-        h = self.pos_encoder(h)
-        out = self.encoder(h)
-        rep = out[:, 0] if self.aggregation == "cls" else out.mean(dim=1)
-        return self.head(rep).squeeze(-1)
+        return preds * self.y_std + self.y_mean
 
 
 class TransformerBenchmarkRegressor(BaseRegressor):
@@ -448,6 +320,8 @@ class TransformerBenchmarkRegressor(BaseRegressor):
         batch_size: Batch size for training DataLoader.
         weight_decay: L2 penalty for Adam optimizer.
         device: Device to use for training and inference ('auto', 'cpu', 'cuda').
+        show_progress: Whether to display a tqdm progress bar during training.
+        normalize_features: Whether to standardize input features to zero mean and unit variance.
     """
 
     accepts_sequence: bool = True
@@ -464,7 +338,7 @@ class TransformerBenchmarkRegressor(BaseRegressor):
         epochs: int = 30,
         batch_size: int = 16,
         weight_decay: float = 1e-4,
-        device: str = "auto",
+        device: str | torch.device = "auto",
         show_progress: bool = True,
         normalize_features: bool = True,
     ):
@@ -487,12 +361,11 @@ class TransformerBenchmarkRegressor(BaseRegressor):
         self.epochs = epochs
         self.batch_size = batch_size
         self.weight_decay = weight_decay
-        self.device_str = device
         self.device = resolve_device(device)
         self.show_progress = show_progress
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
-        self.model: _TorchTransformerRegressor | None = None
+        self.model: TorchTransformerEncoder | None = None
         self.y_mean: float = 0.0
         self.y_std: float = 1.0
 
@@ -506,36 +379,22 @@ class TransformerBenchmarkRegressor(BaseRegressor):
         Returns:
             TransformerBenchmarkRegressor: Fitted regressor instance.
         """
-        if self.normalize_features:
-            self.scaler = StandardScaler()
-            X_np = X.detach().cpu().numpy()
-            orig_shape = X_np.shape
-            X_flat = X_np.reshape(-1, orig_shape[-1])
-            X_np = (
-                self.scaler.fit_transform(X_flat).astype(np.float32).reshape(orig_shape)
-            )
-            X_t = torch.as_tensor(X_np, dtype=torch.float32)
-        else:
-            self.scaler = None
-            X_t = X.detach().to(dtype=torch.float32)
-
+        X_t = X.detach()
         if X_t.ndim == 2:
             X_t = X_t.unsqueeze(1)
-        y_t = y.detach().to(dtype=torch.float32).ravel()
+        self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
+        y_norm, self.y_mean, self.y_std = _standardize_targets(y)
 
-        self.y_mean = float(y_t.mean().item())
-        self.y_std = float(y_t.std().item()) if float(y_t.std().item()) > 1e-8 else 1.0
-        y_norm = (y_t - self.y_mean) / self.y_std
-
-        in_dim = X_t.shape[-1]
-        self.model = _TorchTransformerRegressor(
-            in_dim=in_dim,
+        self.model = TorchTransformerEncoder(
+            in_dim=X_t.shape[-1],
+            out_dim=1,
             d_model=self.d_model,
             nhead=self.nhead,
             num_layers=self.num_layers,
             dim_feedforward=self.dim_feedforward,
             dropout=self.dropout,
             aggregation=self.aggregation,
+            squeeze_output=True,
         ).to(self.device)
 
         train_torch_model(
@@ -550,6 +409,7 @@ class TransformerBenchmarkRegressor(BaseRegressor):
             device=self.device,
             show_progress=self.show_progress,
             desc="Training TransformerRegressor",
+            scaler=self.scaler,
         )
         return self
 
@@ -561,24 +421,20 @@ class TransformerBenchmarkRegressor(BaseRegressor):
 
         Returns:
             torch.Tensor: Predicted continuous targets of shape (N,).
+
+        Raises:
+            RuntimeError: If the regressor has not been fitted yet.
         """
         if self.model is None:
             raise RuntimeError("Regressor has not been fitted yet.")
-
-        if self.scaler is not None:
-            X_np = X.detach().cpu().numpy()
-            orig_shape = X_np.shape
-            X_flat = X_np.reshape(-1, orig_shape[-1])
-            X_np = self.scaler.transform(X_flat).astype(np.float32).reshape(orig_shape)
-            X_t = torch.as_tensor(X_np, dtype=torch.float32)
-        else:
-            X_t = X.detach().to(dtype=torch.float32)
-
+        X_t = X.detach()
         if X_t.ndim == 2:
             X_t = X_t.unsqueeze(1)
-        X_t = X_t.to(self.device)
-
-        self.model.eval()
-        with torch.inference_mode():
-            preds = self.model(X_t).cpu()
+        preds = predict_torch_model(
+            model=self.model,
+            X=X_t,
+            batch_size=self.batch_size,
+            device=self.device,
+            scaler=self.scaler,
+        )
         return preds * self.y_std + self.y_mean

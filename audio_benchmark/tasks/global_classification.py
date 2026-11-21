@@ -1,19 +1,21 @@
 """Global audio classification task."""
 
 import time
-from collections import Counter
 from typing import Any
 
-import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, f1_score
-from sklearn.preprocessing import LabelEncoder
 from torch.utils.data import Dataset
 
 from audio_benchmark.classifiers.models import BaseClassifier
 from audio_benchmark.dataset import validate_dataset
-from audio_benchmark.exceptions import InvalidDatasetError, TaskError
-from audio_benchmark.tasks.base import BaseTask
+from audio_benchmark.exceptions import InvalidDatasetError
+from audio_benchmark.tasks.base import (
+    BaseTask,
+    compute_classification_baseline,
+    encode_classification_labels,
+    fit_label_encoder,
+)
+from audio_benchmark.utils import SUPPORTED_POOLING_MODES
 
 
 class GlobalClassificationTask(BaseTask):
@@ -41,11 +43,16 @@ class GlobalClassificationTask(BaseTask):
 
         Raises:
             TypeError: If classifier is not an instance of BaseClassifier.
+            ValueError: If pooling is not one of the supported pooling modes.
         """
         super().__init__(name=name)
         if not isinstance(classifier, BaseClassifier):
             raise TypeError(
                 f"classifier must be an instantiated BaseClassifier instance, got {type(classifier).__name__}."
+            )
+        if pooling not in SUPPORTED_POOLING_MODES:
+            raise ValueError(
+                f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
             )
 
         self.classifier = classifier
@@ -59,8 +66,16 @@ class GlobalClassificationTask(BaseTask):
         """Verify that the dataset metadata contains the expected label_key."""
         validate_dataset(dataset, required_metadata_keys=[self.label_key])
 
+    def get_extraction_pooling(self) -> str | None:
+        """Return pooling mode unless the classifier consumes unpooled sequences."""
+        if getattr(self.classifier, "accepts_sequence", False):
+            return None
+        return self.pooling
+
     def pool_representations(self, representations: torch.Tensor) -> torch.Tensor:
         """Pool sequence representations (N, T', C') into clip-level features (N, C')."""
+        if representations.ndim == 2:
+            return representations
         return self.apply_pooling(representations, self.pooling)
 
     def _extract_split_labels(
@@ -70,14 +85,7 @@ class GlobalClassificationTask(BaseTask):
         split_name: str,
     ) -> list[Any]:
         """Validate split lengths and extract labels from metadata."""
-        if len(representations) != len(metadata):
-            raise TaskError(
-                f"Length mismatch: {len(representations)} {split_name} representations vs "
-                f"{len(metadata)} {split_name} metadata entries."
-            )
-        if len(representations) == 0:
-            raise TaskError(f"No {split_name} representations provided for evaluation.")
-
+        self._validate_split_lengths(representations, metadata, split_name)
         labels: list[Any] = []
         for idx, meta in enumerate(metadata):
             if self.label_key not in meta:
@@ -111,17 +119,9 @@ class GlobalClassificationTask(BaseTask):
         raw_test_labels = self._extract_split_labels(
             test_representations, test_metadata, "test"
         )
-
-        encoder = LabelEncoder()
-        encoder.fit(raw_train_labels + raw_test_labels)
-        num_classes = len(encoder.classes_)
-        if num_classes < 2:
-            raise TaskError(
-                f"Global classification requires at least 2 distinct classes, but found {num_classes}."
-            )
-
-        y_train = torch.as_tensor(encoder.transform(raw_train_labels), dtype=torch.long)
-        y_test = torch.as_tensor(encoder.transform(raw_test_labels), dtype=torch.long)
+        _, y_train, y_test = encode_classification_labels(
+            raw_train_labels, raw_test_labels, "Global classification"
+        )
 
         if getattr(self.classifier, "accepts_sequence", False):
             X_train = train_representations
@@ -170,49 +170,29 @@ class GlobalClassificationTask(BaseTask):
         Returns:
             dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
         """
-        if not isinstance(dataset, Dataset):
-            raise TypeError(
-                f"dataset must be an instance of Dataset, got {type(dataset).__name__}."
-            )
-        if testset is not None and not isinstance(testset, Dataset):
-            raise TypeError(
-                f"testset must be an instance of Dataset, got {type(testset).__name__}."
-            )
-        self.validate_dataset(dataset)
-        if testset is not None:
-            self.validate_dataset(testset)
-
-        train_metadata = self.extract_metadata(dataset)
-        test_metadata = (
-            self.extract_metadata(testset) if testset is not None else train_metadata
-        )
-
+        train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
         raw_train_labels = [m[self.label_key] for m in train_metadata]
-        raw_test_labels = [m[self.label_key] for m in test_metadata]
+        raw_test_labels = (
+            [m[self.label_key] for m in test_metadata]
+            if testset is not None
+            else raw_train_labels
+        )
 
-        encoder = LabelEncoder()
-        encoder.fit(raw_train_labels + raw_test_labels)
+        all_labels = (
+            raw_train_labels + raw_test_labels
+            if testset is not None
+            else raw_train_labels
+        )
+        encoder = fit_label_encoder(all_labels, "Global classification")
+        train_counts, baseline = compute_classification_baseline(
+            raw_train_labels,
+            raw_test_labels,
+            encoder,
+            self.metric,
+            self.m_min,
+            self.m_max,
+        )
         classes = [str(c) for c in encoder.classes_]
-        num_classes = len(classes)
-        if num_classes < 2:
-            raise TaskError(
-                f"Global classification requires at least 2 distinct classes, but found {num_classes}."
-            )
-
-        train_counts = Counter(raw_train_labels)
-        majority_raw = train_counts.most_common(1)[0][0]
-        class_counts = {str(c): int(train_counts[c]) for c in encoder.classes_}
-
-        y_test = encoder.transform(raw_test_labels)
-        y_pred_baseline = np.full_like(y_test, encoder.transform([majority_raw])[0])
-
-        baseline_accuracy = float(accuracy_score(y_test, y_pred_baseline))
-        baseline_macro_f1 = float(
-            f1_score(y_test, y_pred_baseline, average="macro", zero_division=0)
-        )
-        baseline_micro_f1 = float(
-            f1_score(y_test, y_pred_baseline, average="micro", zero_division=0)
-        )
 
         return {
             "task": self.name,
@@ -220,18 +200,8 @@ class GlobalClassificationTask(BaseTask):
             + (len(test_metadata) if testset is not None else 0),
             "train_samples": len(train_metadata),
             "test_samples": len(test_metadata) if testset is not None else 0,
-            "num_classes": int(num_classes),
+            "num_classes": len(classes),
             "classes": classes,
-            "class_counts": class_counts,
-            "majority_class": str(majority_raw),
-            "baseline_strategy": "majority_class",
-            "baseline_metric": self.metric,
-            "baseline_value": baseline_accuracy,
-            "baseline_normalized_value": self.normalize_metric(
-                baseline_accuracy, self.m_min, self.m_max
-            ),
-            "baseline_accuracy": baseline_accuracy,
-            "baseline_macro_f1": baseline_macro_f1,
-            "baseline_micro_f1": baseline_micro_f1,
-            "chance_level": float(1.0 / num_classes),
+            "class_counts": {str(c): int(train_counts[c]) for c in encoder.classes_},
+            **baseline,
         }

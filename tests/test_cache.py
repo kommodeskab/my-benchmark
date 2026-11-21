@@ -127,3 +127,46 @@ def test_cache_invalid_dtype_raises(tmp_path):
     cache = RepresentationCache(cache_dir=tmp_path)
     with pytest.raises(ValueError, match="Unsupported feature dtype"):
         cache.save("m", "d", [torch.randn(2, 3, 4)], [{"idx": 0}], dtype="int32")
+
+
+def test_cache_load_single_representation_and_manifest(tmp_path):
+    cache = RepresentationCache(cache_dir=tmp_path)
+    reps = [torch.randn(5, 8), torch.randn(5, 16)]
+    meta = [{"idx": i} for i in range(5)]
+
+    cache.save("m", "d", reps, meta, dtype="float16", pooling="mean")
+    manifest = cache.load_manifest("m", "d")
+    assert manifest["pooling"] == "mean"
+    assert manifest["num_representations"] == 2
+
+    loaded_meta = cache.load_metadata("m", "d")
+    assert len(loaded_meta) == 5
+
+    rep1 = cache.load_representation("m", "d", 1)
+    assert rep1.shape == (5, 16)
+    assert torch.allclose(rep1, reps[1].to(torch.float16))
+
+
+def test_cache_has_does_not_create_empty_model_directory(tmp_path):
+    cache = RepresentationCache(cache_dir=tmp_path)
+    assert not cache.has("ghost_model", "ghost_dataset")
+    assert not (tmp_path / "ghost_model").exists()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[]",
+        '{"num_representations": null}',
+        '{"num_representations": 0}',
+        '{"num_representations": -1}',
+        '{"num_representations": true}',
+    ],
+)
+def test_cache_has_handles_malformed_manifests(tmp_path, content):
+    cache = RepresentationCache(cache_dir=tmp_path)
+    entry_dir = cache.get_cache_path("bad_model", "bad_ds")
+    entry_dir.mkdir(parents=True)
+    (entry_dir / "metadata.pt").write_bytes(b"placeholder")
+    (entry_dir / "manifest.json").write_text(content, encoding="utf-8")
+    assert not cache.has("bad_model", "bad_ds")

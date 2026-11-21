@@ -312,3 +312,23 @@ def test_frame_classification_ignore_label():
     assert "0" not in info["classes"]
     assert info["train_frames"] == 4
     assert info["test_frames"] == 2
+
+    # Clip 0 is completely ignored; clip 1 & 2 carry valid frames; examine_data with testset=None
+    mixed_reps = torch.tensor(
+        [
+            [[999.0, 999.0], [999.0, 999.0], [999.0, 999.0]],
+            [[1.0, 1.0], [10.0, 10.0], [999.0, 999.0]],
+            [[1.0, 1.0], [10.0, 10.0], [999.0, 999.0]],
+        ],
+        dtype=torch.float32,
+    )
+    mixed_meta = [
+        {"frame_labels": [0, 0, 0]},
+        {"frame_labels": [1, 2, 0]},
+        {"frame_labels": [1, 2, 0]},
+    ]
+    res_mixed = task.evaluate(mixed_reps, mixed_meta, test_reps, test_meta)
+    assert res_mixed["accuracy"] == 1.0
+    info_single = task.examine_data(SimpleDataset(mixed_meta, audio_length=30))
+    assert info_single["train_frames"] == 4
+    assert info_single["test_frames"] == 0
