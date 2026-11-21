@@ -99,7 +99,8 @@ class LinearBenchmarkClassifier(BaseClassifier):
         if norm_type == "ridge":
             self.model_type = "ridge"
             self.model: LogisticRegression | RidgeClassifier = RidgeClassifier(
-                random_state=random_state
+                random_state=random_state,
+                copy_X=False,
             )
         elif norm_type == "logistic":
             self.model_type = "logistic"
@@ -123,6 +124,9 @@ class LinearBenchmarkClassifier(BaseClassifier):
         """
         self.scaler = fit_feature_scaler(X) if self.normalize_features else None
         X_np = transform_features_numpy(X, self.scaler)
+        if self.scaler is None and self.model_type == "ridge":
+            # copy_X=False mutates X_np in place; copy only when not already materialized by scaler.
+            X_np = X_np.copy()
         y_np = y.detach().cpu().numpy().ravel()
         self.model.fit(X_np, y_np)
         return self

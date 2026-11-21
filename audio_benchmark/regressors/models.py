@@ -106,7 +106,7 @@ class LinearBenchmarkRegressor(BaseRegressor):
         self.random_state = random_state
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
-        self.model = Ridge(alpha=alpha, random_state=random_state)
+        self.model = Ridge(alpha=alpha, random_state=random_state, copy_X=False)
 
     def fit(self, X: torch.Tensor, y: torch.Tensor) -> "LinearBenchmarkRegressor":
         """Fit the linear regressor on features X and targets y.
@@ -120,6 +120,9 @@ class LinearBenchmarkRegressor(BaseRegressor):
         """
         self.scaler = fit_feature_scaler(X) if self.normalize_features else None
         X_np = transform_features_numpy(X, self.scaler)
+        if self.scaler is None:
+            # copy_X=False mutates X_np in place; copy only when not already materialized by scaler.
+            X_np = X_np.copy()
         y_np = y.detach().cpu().numpy().ravel()
         self.model.fit(X_np, y_np)
         return self

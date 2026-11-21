@@ -22,7 +22,14 @@ def synthetic_regression_data():
 def test_linear_regressor(synthetic_regression_data):
     X_train, y_train, X_test, y_test = synthetic_regression_data
     reg = LinearBenchmarkRegressor(alpha=1.0)
+    assert reg.model.copy_X is False
+    X_train_before = X_train.clone()
     reg.fit(X_train, y_train)
+    assert torch.equal(X_train, X_train_before)
+
+    reg_no_norm = LinearBenchmarkRegressor(alpha=1.0, normalize_features=False)
+    reg_no_norm.fit(X_train, y_train)
+    assert torch.equal(X_train, X_train_before)
 
     preds = reg.predict(X_test)
     assert isinstance(preds, torch.Tensor)

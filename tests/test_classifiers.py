@@ -45,12 +45,21 @@ def test_linear_classifier(synthetic_data):
 
     # Ridge classifier mode
     clf_ridge = LinearBenchmarkClassifier(model_type="ridge")
+    assert clf_ridge.model.copy_X is False
+    X_train_before = X_train.clone()
     clf_ridge.fit(X_train, y_train)
+    assert torch.equal(X_train, X_train_before)
     preds_ridge = clf_ridge.predict(X_test)
     assert isinstance(preds_ridge, torch.Tensor)
     assert len(preds_ridge) == len(X_test)
     metrics_ridge = clf_ridge.evaluate(X_test, y_test)
     assert 0.0 <= metrics_ridge["accuracy"] <= 1.0
+
+    clf_ridge_no_norm = LinearBenchmarkClassifier(
+        model_type="ridge", normalize_features=False
+    )
+    clf_ridge_no_norm.fit(X_train, y_train)
+    assert torch.equal(X_train, X_train_before)
 
     # Ridge does not support predict_proba
     with pytest.raises(AttributeError, match="does not support predict_proba"):
