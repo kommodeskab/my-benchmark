@@ -14,7 +14,7 @@ class InvalidModelError(BenchmarkError):
 
 
 class InvalidModelOutputError(BenchmarkError):
-    """Raised when a representation model output shape does not match (B, C', T')."""
+    """Raised when a model's output is not a list of (B, C_i, T_i) tensors consistent across batches."""
 
 
 class TaskError(BenchmarkError):

@@ -1,10 +1,9 @@
-"""CTC and Attention-based Transformer Decoder probes for variable-length sequence modeling."""
-
-from __future__ import annotations
+"""CTC and Transformer-decoder probes for predicting token sequences."""
 
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import Self
 
 import torch
 from torch import nn
@@ -13,11 +12,13 @@ from tqdm import tqdm
 
 from audio_benchmark.utils import PositionalEncoding, resolve_device
 
+BLANK_ID = 0
+
 
 def _pad_representation_batch(
     reps: Sequence[torch.Tensor],
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
-    """Zero-pad variable-length 2D representation tensors in a batch to the longest sequence.
+    """Zero-pad variable-length (T'_i, C') tensors to the longest sequence in the batch.
 
     Args:
         reps: Sequence of 2D tensors of shape (T'_i, C').
@@ -28,9 +29,6 @@ def _pad_representation_batch(
             - lengths: List of unpadded sequence lengths T'_i.
             - memory_key_padding_mask: Boolean tensor of shape (B, max_T') where True indicates padded positions.
     """
-    if not reps:
-        return torch.empty(0), [], torch.empty((0, 0), dtype=torch.bool)
-
     lengths = [int(r.shape[0]) for r in reps]
     max_len = max(lengths)
     stacked = nn.utils.rnn.pad_sequence(
@@ -51,16 +49,16 @@ class BaseSequenceProbe(ABC):
         X: list[torch.Tensor],
         targets: list[list[int]],
         vocab_size: int,
-    ) -> BaseSequenceProbe:
-        """Fit the probe on representation features X and integer token targets.
+    ) -> Self:
+        """Fit the probe on representation sequences and integer token targets.
 
         Args:
             X: List of 2D representation tensors of shape (T'_i, C').
-            targets: List of integer target sequences.
-            vocab_size: Number of unique vocabulary tokens.
+            targets: List of target token ID sequences, with IDs in [0, vocab_size).
+            vocab_size: Number of distinct tokens.
 
         Returns:
-            BaseSequenceProbe: Fitted probe instance.
+            Self: The fitted probe.
         """
 
     @abstractmethod
@@ -71,40 +69,35 @@ class BaseSequenceProbe(ABC):
             X: List of 2D representation tensors of shape (T'_i, C').
 
         Returns:
-            list[list[int]]: Decoded token ID sequences per sample.
+            list[list[int]]: Predicted token ID sequences, one per sample.
         """
 
 
 class _TorchCTCProbe(nn.Module):
-    """Internal PyTorch linear projection for CTC loss."""
+    """Linear projection to CTC classes: the blank (BLANK_ID) followed by token IDs shifted by 1."""
 
     def __init__(self, in_dim: int, vocab_size: int):
         super().__init__()
-        self.vocab_size = vocab_size
-        self.blank_id = 0
-        self.num_classes = vocab_size + 1
-        self.linear = nn.Linear(in_dim, self.num_classes)
+        self.linear = nn.Linear(in_dim, vocab_size + 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = self.linear(x)
         log_probs = nn.functional.log_softmax(logits, dim=-1)
+        # nn.CTCLoss expects (T, B, C).
         return log_probs.transpose(0, 1)
 
-    def greedy_decode(
-        self, x: torch.Tensor, lengths: Sequence[int] | None = None
-    ) -> list[list[int]]:
+    def greedy_decode(self, x: torch.Tensor, lengths: Sequence[int]) -> list[list[int]]:
         self.eval()
         with torch.inference_mode():
             preds = self.linear(x).argmax(dim=-1).cpu().numpy()
 
         decoded_batch: list[list[int]] = []
-        for i, seq in enumerate(preds):
-            valid_seq = seq[: lengths[i]] if lengths is not None else seq
+        for seq, length in zip(preds, lengths, strict=True):
             collapsed: list[int] = []
             prev_token = None
-            for tok in valid_seq:
+            for tok in seq[:length]:
                 if tok != prev_token:
-                    if tok != self.blank_id:
+                    if tok != BLANK_ID:
                         collapsed.append(int(tok - 1))
                     prev_token = tok
             decoded_batch.append(collapsed)
@@ -123,12 +116,7 @@ def _collate_ctc_batch(
 class CTCSequenceProbe(BaseSequenceProbe):
     """Linear projection trained with Connectionist Temporal Classification (CTC) loss.
 
-    Args:
-        epochs: Number of training epochs.
-        batch_size: Batch size for probe training.
-        lr: Learning rate for probe optimizer.
-        device: Device to train on ('auto', 'cpu', 'cuda').
-        show_progress: Whether to display a tqdm progress bar during training.
+    Weight initialization and batch shuffling use the global torch RNG.
     """
 
     def __init__(
@@ -139,6 +127,15 @@ class CTCSequenceProbe(BaseSequenceProbe):
         device: str | torch.device = "auto",
         show_progress: bool = True,
     ):
+        """Initialize the CTC probe.
+
+        Args:
+            epochs: Number of training epochs.
+            batch_size: Batch size for training and prediction.
+            lr: Adam learning rate.
+            device: Device to train on ('auto', 'cpu', 'cuda', ...).
+            show_progress: Whether to show a progress bar during training.
+        """
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
@@ -151,16 +148,16 @@ class CTCSequenceProbe(BaseSequenceProbe):
         X: list[torch.Tensor],
         targets: list[list[int]],
         vocab_size: int,
-    ) -> CTCSequenceProbe:
-        """Fit the CTC probe on features X and token targets.
+    ) -> Self:
+        """Fit the CTC probe on representation sequences and token targets.
 
         Args:
             X: List of 2D representation tensors of shape (T'_i, C').
-            targets: List of integer target sequences.
-            vocab_size: Number of distinct vocabulary tokens.
+            targets: List of target token ID sequences, with IDs in [0, vocab_size).
+            vocab_size: Number of distinct tokens.
 
         Returns:
-            CTCSequenceProbe: Fitted probe instance.
+            Self: The fitted probe.
 
         Raises:
             ValueError: If X is empty or X and targets differ in length.
@@ -185,7 +182,7 @@ class CTCSequenceProbe(BaseSequenceProbe):
         )
 
         optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
-        criterion = nn.CTCLoss(blank=0, zero_infinity=True)
+        criterion = nn.CTCLoss(blank=BLANK_ID, zero_infinity=True)
 
         self.model.train()
         pbar = tqdm(
@@ -198,6 +195,7 @@ class CTCSequenceProbe(BaseSequenceProbe):
             total_loss = 0.0
             for batch_reps, rep_lengths, batch_targets in loader:
                 batch_reps = batch_reps.to(self.device)
+                # Token IDs are shifted by 1 to make room for the blank class.
                 shifted_targets = [[tok + 1 for tok in seq] for seq in batch_targets]
                 flat_targets = torch.tensor(
                     [tok for seq in shifted_targets for tok in seq],
@@ -219,13 +217,16 @@ class CTCSequenceProbe(BaseSequenceProbe):
         return self
 
     def predict(self, X: list[torch.Tensor]) -> list[list[int]]:
-        """Predict token ID sequences from representations X.
+        """Predict token ID sequences by greedy CTC decoding.
 
         Args:
             X: List of 2D representation tensors of shape (T'_i, C').
 
         Returns:
-            list[list[int]]: Decoded token sequences.
+            list[list[int]]: Predicted token ID sequences.
+
+        Raises:
+            RuntimeError: If the probe has not been fitted.
         """
         if self.model is None:
             raise RuntimeError("CTCSequenceProbe has not been fitted yet.")
@@ -242,7 +243,10 @@ class CTCSequenceProbe(BaseSequenceProbe):
 
 
 class _TorchTransformerDecoder(nn.Module):
-    """Internal PyTorch autoregressive Transformer Decoder."""
+    """Autoregressive Transformer decoder cross-attending to representation sequences.
+
+    Token IDs are shifted by NUM_SPECIAL to make room for the PAD, SOS and EOS tokens.
+    """
 
     PAD_ID = 0
     SOS_ID = 1
@@ -253,14 +257,13 @@ class _TorchTransformerDecoder(nn.Module):
         self,
         in_dim: int,
         vocab_size: int,
-        d_model: int = 64,
-        nhead: int = 4,
-        num_layers: int = 2,
-        dim_feedforward: int = 128,
-        dropout: float = 0.1,
+        d_model: int,
+        nhead: int,
+        num_layers: int,
+        dim_feedforward: int,
+        dropout: float,
     ):
         super().__init__()
-        self.vocab_size = vocab_size
         self.total_tokens = vocab_size + self.NUM_SPECIAL
         self.d_model = d_model
 
@@ -286,14 +289,12 @@ class _TorchTransformerDecoder(nn.Module):
         self,
         memory: torch.Tensor,
         tgt: torch.Tensor,
-        tgt_mask: torch.Tensor | None = None,
         tgt_key_padding_mask: torch.Tensor | None = None,
         memory_key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if tgt_mask is None:
-            tgt_mask = nn.Transformer.generate_square_subsequent_mask(
-                tgt.size(1), device=tgt.device, dtype=torch.bool
-            )
+        tgt_mask = nn.Transformer.generate_square_subsequent_mask(
+            tgt.size(1), device=tgt.device, dtype=torch.bool
+        )
         proj_memory = self.memory_proj(memory)
         tgt_embed = self.pos_encoder(
             self.token_embedding(tgt) * math.sqrt(self.d_model)
@@ -310,7 +311,7 @@ class _TorchTransformerDecoder(nn.Module):
     def generate(
         self,
         memory: torch.Tensor,
-        max_len: int = 50,
+        max_len: int,
         memory_key_padding_mask: torch.Tensor | None = None,
     ) -> list[list[int]]:
         self.eval()
@@ -350,13 +351,13 @@ class _TorchTransformerDecoder(nn.Module):
 def _collate_transformer_batch(
     batch: list[tuple[torch.Tensor, list[int]]],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Collate batch with padded representations, teacher-forcing inputs, targets, and padding masks."""
+    """Collate padded representations, teacher-forcing inputs, targets and padding masks."""
     reps, _, memory_padding_mask = _pad_representation_batch(
         [item[0] for item in batch]
     )
     targets = [item[1] for item in batch]
 
-    max_len = max(len(t) for t in targets) if targets else 0
+    max_len = max(len(t) for t in targets)
     batch_size = len(batch)
     pad_id = _TorchTransformerDecoder.PAD_ID
     sos_id = _TorchTransformerDecoder.SOS_ID
@@ -381,19 +382,10 @@ def _collate_transformer_batch(
 
 
 class TransformerDecoderProbe(BaseSequenceProbe):
-    """Autoregressive Transformer Decoder probe with cross-attention.
+    """Autoregressive Transformer decoder probe that cross-attends to the representations.
 
-    Args:
-        d_model: Decoder embedding and hidden dimension.
-        nhead: Number of attention heads in multi-head attention.
-        num_layers: Number of transformer decoder layers.
-        dim_feedforward: Dimension of feedforward network layer.
-        dropout: Dropout probability.
-        epochs: Number of training epochs.
-        batch_size: Batch size for training.
-        lr: Learning rate for probe optimizer.
-        device: Device to train on ('auto', 'cpu', 'cuda').
-        show_progress: Whether to display a tqdm progress bar during training.
+    Trained with teacher forcing and decoded greedily. Weight initialization, dropout
+    and batch shuffling use the global torch RNG.
     """
 
     def __init__(
@@ -409,6 +401,23 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         device: str | torch.device = "auto",
         show_progress: bool = True,
     ):
+        """Initialize the Transformer decoder probe.
+
+        Args:
+            d_model: Decoder embedding and hidden dimension.
+            nhead: Number of attention heads.
+            num_layers: Number of decoder layers.
+            dim_feedforward: Hidden dimension of the feedforward layers.
+            dropout: Dropout probability.
+            epochs: Number of training epochs.
+            batch_size: Batch size for training and prediction.
+            lr: Adam learning rate.
+            device: Device to train on ('auto', 'cpu', 'cuda', ...).
+            show_progress: Whether to show a progress bar during training.
+
+        Raises:
+            ValueError: If d_model is not divisible by nhead.
+        """
         if d_model % nhead != 0:
             raise ValueError(
                 f"d_model ({d_model}) must be divisible by nhead ({nhead})."
@@ -424,23 +433,23 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         self.device = resolve_device(device)
         self.show_progress = show_progress
         self.model: _TorchTransformerDecoder | None = None
-        self.max_gen_len = 50
+        self.max_gen_len: int | None = None
 
     def fit(
         self,
         X: list[torch.Tensor],
         targets: list[list[int]],
         vocab_size: int,
-    ) -> TransformerDecoderProbe:
-        """Fit the Transformer Decoder probe on features X and token targets.
+    ) -> Self:
+        """Fit the decoder on representation sequences and token targets.
 
         Args:
             X: List of 2D representation tensors of shape (T'_i, C').
-            targets: List of integer target sequences.
-            vocab_size: Number of distinct vocabulary tokens.
+            targets: List of target token ID sequences, with IDs in [0, vocab_size).
+            vocab_size: Number of distinct tokens.
 
         Returns:
-            TransformerDecoderProbe: Fitted probe instance.
+            Self: The fitted probe.
 
         Raises:
             ValueError: If X is empty or X and targets differ in length.
@@ -462,8 +471,7 @@ class TransformerDecoderProbe(BaseSequenceProbe):
             dropout=self.dropout,
         ).to(self.device)
 
-        max_target_len = max(len(t) for t in targets) if targets else 0
-        self.max_gen_len = max_target_len + 15
+        self.max_gen_len = max(len(t) for t in targets) + 15
 
         pairs = list(zip(X, targets, strict=True))
         loader = DataLoader(
@@ -511,15 +519,20 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         return self
 
     def predict(self, X: list[torch.Tensor]) -> list[list[int]]:
-        """Predict token ID sequences from representations X.
+        """Predict token ID sequences by greedy autoregressive decoding.
+
+        Decoding stops at EOS or after the longest training sequence length + 15 tokens.
 
         Args:
             X: List of 2D representation tensors of shape (T'_i, C').
 
         Returns:
-            list[list[int]]: Decoded token sequences.
+            list[list[int]]: Predicted token ID sequences.
+
+        Raises:
+            RuntimeError: If the probe has not been fitted.
         """
-        if self.model is None:
+        if self.model is None or self.max_gen_len is None:
             raise RuntimeError("TransformerDecoderProbe has not been fitted yet.")
         if not X:
             return []

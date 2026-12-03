@@ -1,459 +1,254 @@
-"""End-to-end integration tests for AudioBenchmark."""
+"""End-to-end tests for AudioBenchmark and BenchmarkResult."""
 
 import pytest
+import torch
+from helpers import MultiRepModel
+from torch import nn
+from torch.utils.data import Dataset
 
-from audio_benchmark.benchmark import AudioBenchmark
-from audio_benchmark.classifiers import KNNBenchmarkClassifier, MLPBenchmarkClassifier
-from audio_benchmark.dummy import DummyAudioDataset, DummyAudioModel
-from audio_benchmark.tasks.global_classification import GlobalClassificationTask
+from audio_benchmark import (
+    AudioBenchmark,
+    BaseDataset,
+    BenchmarkResult,
+    DummyAudioDataset,
+    DummyAudioModel,
+    GlobalClassificationTask,
+    KNNBenchmarkClassifier,
+    LogisticBenchmarkClassifier,
+    TransformerBenchmarkClassifier,
+    extract_representations,
+)
+from audio_benchmark.exceptions import (
+    InvalidDatasetError,
+    InvalidModelError,
+    InvalidModelOutputError,
+)
 
 
-def test_benchmark_end_to_end_dummy(tmp_path):
-    # Tiny dataset and short audio length for near-instant execution
-    train_dataset = DummyAudioDataset(num_samples=12, audio_length=320, num_classes=3)
-    test_dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=3)
-    model = DummyAudioModel(representation_dim=16)
-    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
+class VariableLengthDataset(Dataset):
+    def __init__(self, lengths: list[int]):
+        self.lengths = lengths
+        # Unrelated attribute that must not be mistaken for a fixed audio length.
+        self.length = len(lengths)
 
-    benchmark = AudioBenchmark(
-        dataset=train_dataset,
-        testset=test_dataset,
-        task=task,
-        dataset_name="dummy_audio",
+    def __len__(self):
+        return len(self.lengths)
+
+    def __getitem__(self, idx):
+        return {
+            "waveform": torch.ones(1, self.lengths[idx]),
+            "sample_rate": 16000,
+            "metadata": {"label": idx % 2},
+        }
+
+
+def make_benchmark(
+    tmp_path,
+    task=None,
+    train_dataset=None,
+    test_dataset=None,
+    enable_cache=True,
+):
+    return AudioBenchmark(
+        train_dataset=train_dataset
+        or DummyAudioDataset(num_samples=12, audio_length=320, num_classes=3),
+        test_dataset=test_dataset
+        or DummyAudioDataset(num_samples=6, audio_length=320, num_classes=3, seed=1),
+        task=task or GlobalClassificationTask(classifier=KNNBenchmarkClassifier()),
+        train_name="train",
+        test_name="test",
         cache_dir=tmp_path,
-        enable_cache=True,
+        enable_cache=enable_cache,
     )
 
-    # 1. First run: should compute and cache representations
-    results1 = benchmark.run(
+
+def run(benchmark, model, model_name="m", **run_args):
+    return benchmark.run(
         model=model,
-        model_name="dummy_encoder_v1",
+        model_name=model_name,
         batch_size=4,
         device="cpu",
+        show_progress=False,
+        **run_args,
     )
 
-    assert isinstance(results1, list)
-    assert len(results1) == 2
-    assert results1[0].model_name == "dummy_encoder_v1"
-    assert results1[0].representation_index == 0
-    assert results1[1].representation_index == 1
-    assert not results1[0].cached
-    assert results1[0].representations_shape[0] == 12
-    assert "accuracy" in results1[0].metrics
 
-    # 2. Second run: should hit cache
-    results2 = benchmark.run(
-        model=model,
-        model_name="dummy_encoder_v1",
-        batch_size=4,
-        device="cpu",
-    )
+def test_benchmark_caches_representations_per_model_name(tmp_path):
+    benchmark = make_benchmark(tmp_path)
+    model = DummyAudioModel(representation_dim=16)
 
-    assert results2[0].cached
-    assert results2[0].metrics["accuracy"] == results1[0].metrics["accuracy"]
+    first = run(benchmark, model, "v1")
+    assert [r.representation_index for r in first] == [0, 1]
+    assert first[0].model_name == "v1"
+    assert first[0].representations_shape[0] == 12
+    assert not first[0].cached
 
-    # 3. Third run with force_recompute=True: should bypass cache
-    results3 = benchmark.run(
-        model=model,
-        model_name="dummy_encoder_v1",
-        batch_size=4,
-        device="cpu",
-        force_recompute=True,
-    )
+    cached = run(benchmark, model, "v1")
+    assert all(r.cached for r in cached)
+    assert [r.metrics["accuracy"] for r in cached] == [
+        r.metrics["accuracy"] for r in first
+    ]
 
-    assert not results3[0].cached
-
-    # 4. Reuse benchmark instance with a different model
-    model2 = DummyAudioModel(representation_dim=16)
-    results4 = benchmark.run(
-        model=model2,
-        model_name="dummy_encoder_v2",
-        batch_size=4,
-        device="cpu",
-    )
-
-    assert results4[0].model_name == "dummy_encoder_v2"
-    assert not results4[0].cached
-    assert "accuracy" in results4[0].metrics
+    assert not run(benchmark, model, "v1", force_recompute=True)[0].cached
+    assert not run(benchmark, DummyAudioModel(representation_dim=16), "v2")[0].cached
 
 
-def test_benchmark_requires_testset(tmp_path):
+def test_benchmark_evaluates_every_representation_with_its_own_shape(tmp_path):
+    results = run(make_benchmark(tmp_path), MultiRepModel())
+
+    assert len(results) == 2
+    assert [r.representations_shape[2] for r in results] == [8, 12]
+    assert results[0].representations_shape[1] > results[1].representations_shape[1]
+
+
+def test_benchmark_without_cache_creates_no_cache_dir(tmp_path):
+    benchmark = make_benchmark(tmp_path / "cache", enable_cache=False)
+    run(benchmark, DummyAudioModel(representation_dim=8))
+    assert not (tmp_path / "cache").exists()
+
+
+def test_benchmark_rejects_invalid_arguments(tmp_path):
     dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
     task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
 
-    with pytest.raises(TypeError):
-        AudioBenchmark(
-            dataset=dataset,
-            task=task,
-            dataset_name="dummy_audio",
-            cache_dir=tmp_path,
-            enable_cache=False,
-        )
-
-    with pytest.raises(TypeError, match="testset must be an instantiated Dataset"):
-        AudioBenchmark(
-            dataset=dataset,
-            testset=None,
-            task=task,
-            dataset_name="dummy_audio",
-            cache_dir=tmp_path,
-            enable_cache=False,
-        )
-
-
-def test_benchmark_requires_dataset_name(tmp_path):
-    dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
-    testset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
-
-    with pytest.raises(TypeError):
-        AudioBenchmark(
-            dataset=dataset,
-            testset=testset,
-            task=task,
-            cache_dir=tmp_path,
-            enable_cache=False,
-        )
-
-    with pytest.raises(ValueError, match="dataset_name must be a non-empty string"):
-        AudioBenchmark(
-            dataset=dataset,
-            testset=testset,
-            task=task,
-            dataset_name="",
-            cache_dir=tmp_path,
-            enable_cache=False,
-        )
-
-
-def test_benchmark_requires_base_task(tmp_path):
-    dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
-    testset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-
-    # Passing string instead of BaseTask must raise TypeError
+    with pytest.raises(InvalidDatasetError):
+        AudioBenchmark(dataset, None, task, "train", "test")
     with pytest.raises(TypeError, match="task must be an instance of BaseTask"):
-        AudioBenchmark(
-            dataset=dataset,
-            testset=testset,
-            task="global_classification",
-            dataset_name="dummy_audio",
-            cache_dir=tmp_path,
-            enable_cache=False,
+        AudioBenchmark(dataset, dataset, "global_classification", "train", "test")
+    with pytest.raises(InvalidModelError, match="model must be a torch.nn.Module"):
+        make_benchmark(tmp_path, enable_cache=False).run(model=None, model_name="m")
+
+
+@pytest.mark.parametrize(
+    ("train_name", "test_name", "match"),
+    [
+        ("", "test", "train_name must be a non-empty string"),
+        ("train", "  ", "test_name must be a non-empty string"),
+        ("same", "same", "must differ"),
+    ],
+)
+def test_benchmark_rejects_invalid_split_names(train_name, test_name, match):
+    dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
+    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
+    with pytest.raises(ValueError, match=match):
+        AudioBenchmark(dataset, dataset, task, train_name, test_name)
+
+
+def test_benchmark_dtype_is_part_of_the_cache_key(tmp_path):
+    benchmark = make_benchmark(tmp_path)
+    model = DummyAudioModel(representation_dim=16)
+
+    assert not run(benchmark, model)[0].cached
+    assert benchmark.cache.load_manifest("m", "train")["dtype"] == "float16"
+    assert run(benchmark, model)[0].cached
+
+    assert not run(benchmark, model, dtype="float32")[0].cached
+    assert benchmark.cache.load_manifest("m", "train")["dtype"] == "float32"
+
+
+def test_benchmark_prepools_fixed_length_data_only_for_pooled_heads(tmp_path):
+    def fixed_length(num_samples, name):
+        return BaseDataset(
+            DummyAudioDataset(num_samples=num_samples, audio_length=320, num_classes=2),
+            dataset_name=name,
+            sample_rate=16000,
+            length=320,
         )
 
-
-def test_benchmark_with_custom_task_instance(tmp_path):
-    dataset = DummyAudioDataset(num_samples=10, audio_length=320, num_classes=2)
-    testset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
+    train, test = fixed_length(8, "fixed_train"), fixed_length(4, "fixed_test")
     model = DummyAudioModel(representation_dim=16)
-
-    task = GlobalClassificationTask(
-        classifier=MLPBenchmarkClassifier(epochs=1, device="cpu"),
-    )
-
-    benchmark = AudioBenchmark(
-        dataset=dataset,
-        testset=testset,
-        task=task,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=False,
-    )
-
-    results = benchmark.run(
-        model=model,
-        model_name="dummy_mlp_test",
-        batch_size=5,
-        device="cpu",
-    )
-
-    assert isinstance(results, list)
-    assert results[0].metrics["classifier"] == "MLPBenchmarkClassifier"
-    assert "accuracy" in results[0].metrics
-
-
-def test_benchmark_show_progress_in_run(tmp_path):
-    dataset = DummyAudioDataset(num_samples=8, audio_length=320, num_classes=2)
-    testset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    model = DummyAudioModel(representation_dim=16)
-    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
-
-    benchmark = AudioBenchmark(
-        dataset=dataset,
-        testset=testset,
-        task=task,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=False,
-    )
-    assert not hasattr(benchmark, "show_progress")
-
-    results = benchmark.run(
-        model=model,
-        model_name="dummy_progress_test",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-    )
-    assert isinstance(results, list)
-    assert "accuracy" in results[0].metrics
-
-
-def test_benchmark_run_requires_model(tmp_path):
-    dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
-    testset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
-
-    benchmark = AudioBenchmark(
-        dataset=dataset,
-        testset=testset,
-        task=task,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=False,
-    )
-
-    with pytest.raises(TypeError):
-        benchmark.run(model_name="dummy")
-
-    with pytest.raises(
-        TypeError, match="model must be an instantiated torch.nn.Module"
-    ):
-        benchmark.run(model=None, model_name="dummy")
-
-
-def test_benchmark_run_rejects_dataset_args(tmp_path):
-    dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
-    testset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    model = DummyAudioModel(representation_dim=16)
-    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
-
-    benchmark = AudioBenchmark(
-        dataset=dataset,
-        testset=testset,
-        task=task,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=False,
-    )
-
-    with pytest.raises(TypeError):
-        benchmark.run(model=model, model_name="dummy", dataset=dataset)
-
-
-def test_benchmark_run_dtype_default_and_override(tmp_path):
-    train_dataset = DummyAudioDataset(num_samples=8, audio_length=320, num_classes=2)
-    test_dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    model = DummyAudioModel(representation_dim=16)
-    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
-
-    benchmark = AudioBenchmark(
-        dataset=train_dataset,
-        testset=test_dataset,
-        task=task,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=True,
-    )
-
-    res_default = benchmark.run(
-        model=model,
-        model_name="m_dtype",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-    )
-    assert not res_default[0].cached
-    assert benchmark.cache.has("m_dtype", "dummy_audio_train", dtype="float16")
-
-    res_hit = benchmark.run(
-        model=model,
-        model_name="m_dtype",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-    )
-    assert res_hit[0].cached
-
-    res_fp32 = benchmark.run(
-        model=model,
-        model_name="m_dtype",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-        dtype="float32",
-    )
-    assert not res_fp32[0].cached
-    assert benchmark.cache.has("m_dtype", "dummy_audio_train", dtype="float32")
-
-
-def test_benchmark_prepools_fixed_length_and_invalidates_for_sequence_head(tmp_path):
-    from audio_benchmark.classifiers import TransformerBenchmarkClassifier
-    from audio_benchmark.dataset import BaseDataset
-
-    train_ds = BaseDataset(
-        DummyAudioDataset(num_samples=8, audio_length=320, num_classes=2),
-        dataset_name="fixed_train",
-        sample_rate=16000,
-        length=320,
-    )
-    test_ds = BaseDataset(
-        DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2),
-        dataset_name="fixed_test",
-        sample_rate=16000,
-        length=320,
-    )
-    model = DummyAudioModel(representation_dim=16)
-
-    pooled_bench = AudioBenchmark(
-        dataset=train_ds,
-        testset=test_ds,
-        task=GlobalClassificationTask(classifier=KNNBenchmarkClassifier()),
-        dataset_name="fixed_ds",
-        cache_dir=tmp_path,
-        enable_cache=True,
-    )
-    pooled_res = pooled_bench.run(
-        model=model,
-        model_name="m_pool",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-    )
-    assert len(pooled_res[0].representations_shape) == 3
-    manifest = pooled_bench.cache.load_manifest("m_pool", "fixed_ds_train")
-    assert manifest["pooling"] == "mean"
-    assert len(manifest["shapes"][0]) == 2
-
-    # Sequence head must not hit the 2D pre-pooled cache
-    seq_bench = AudioBenchmark(
-        dataset=train_ds,
-        testset=test_ds,
+    pooled = make_benchmark(tmp_path, train_dataset=train, test_dataset=test)
+    sequence = make_benchmark(
+        tmp_path,
         task=GlobalClassificationTask(
             classifier=TransformerBenchmarkClassifier(epochs=1, show_progress=False)
         ),
-        dataset_name="fixed_ds",
-        cache_dir=tmp_path,
-        enable_cache=True,
+        train_dataset=train,
+        test_dataset=test,
     )
-    seq_res = seq_bench.run(
-        model=model,
-        model_name="m_pool",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-    )
-    assert not seq_res[0].cached
-    manifest_after = seq_bench.cache.load_manifest("m_pool", "fixed_ds_train")
-    assert manifest_after["pooling"] is None
-    assert len(manifest_after["shapes"][0]) == 3
 
-    # A pooled head should reuse the unpooled 3D cache without recomputing
-    pooled_again = pooled_bench.run(
-        model=model,
-        model_name="m_pool",
-        batch_size=4,
-        device="cpu",
-        show_progress=False,
-    )
-    assert pooled_again[0].cached
+    run(pooled, model)
+    manifest = pooled.cache.load_manifest("m", "train")
+    assert manifest["pooling"] == "mean"
+    assert len(manifest["shapes"][0]) == 2
+
+    # A sequence head must not reuse the pre-pooled cache, and vice versa: pooling
+    # float16-stored sequences gives different numbers than pooling before the cast.
+    assert not run(sequence, model)[0].cached
+    manifest = sequence.cache.load_manifest("m", "train")
+    assert manifest["pooling"] is None
+    assert len(manifest["shapes"][0]) == 3
+    assert not run(pooled, model)[0].cached
 
 
-def test_benchmark_does_not_prepool_custom_dataset_with_unrelated_length_attr(tmp_path):
-    import torch
-    from torch import nn
-    from torch.utils.data import Dataset
-
-    from audio_benchmark.classifiers import LinearBenchmarkClassifier
-    from audio_benchmark.extractor import extract_representations
-
-    class _CustomVarLenDataset(Dataset):
-        def __init__(self, lengths):
-            self.lengths = lengths
-            self.length = len(lengths)
-
-        def __len__(self):
-            return len(self.lengths)
-
-        def __getitem__(self, idx):
-            return {
-                "waveform": torch.ones(1, self.lengths[idx]),
-                "sample_rate": 16000,
-                "metadata": {"label": idx % 2},
-            }
-
-    class _ConstModel(nn.Module):
+def test_benchmark_does_not_prepool_variable_length_data(tmp_path):
+    class ConstantModel(nn.Module):
         def forward(self, x):
             return [x.unfold(-1, 16, 16).mean(-1).repeat(1, 4, 1)]
 
-    train_ds = _CustomVarLenDataset([160, 160, 640, 640])
-    test_ds = _CustomVarLenDataset([160, 640])
-    model = _ConstModel()
-    bench = AudioBenchmark(
-        dataset=train_ds,
-        testset=test_ds,
-        task=GlobalClassificationTask(
-            classifier=LinearBenchmarkClassifier(), pooling="mean"
-        ),
-        dataset_name="custom_varlen",
-        cache_dir=tmp_path,
-        enable_cache=True,
+    train = VariableLengthDataset([160, 160, 640, 640])
+    model = ConstantModel()
+    benchmark = make_benchmark(
+        tmp_path,
+        task=GlobalClassificationTask(classifier=LogisticBenchmarkClassifier()),
+        train_dataset=train,
+        test_dataset=VariableLengthDataset([160, 640]),
     )
-    bench.run(
-        model=model,
-        model_name="const_m",
-        batch_size=2,
-        device="cpu",
-        show_progress=False,
-    )
+    run(benchmark, model)
 
-    manifest = bench.cache.load_manifest("const_m", "custom_varlen_train")
-    assert manifest["pooling"] is None
-    cached_rep = bench.cache.load_representation("const_m", "custom_varlen_train", 0)
-    full_reps, _ = extract_representations(
-        model=model, dataset=train_ds, batch_size=2, device="cpu", show_progress=False
+    assert benchmark.cache.load_manifest("m", "train")["pooling"] is None
+    cached = benchmark.cache.load_representation("m", "train", 0)
+    full, _ = extract_representations(
+        model=model, dataset=train, batch_size=2, device="cpu", show_progress=False
     )
-    assert torch.allclose(cached_rep.mean(dim=1), full_reps[0].mean(dim=1))
+    assert torch.allclose(cached.mean(dim=1), full[0].mean(dim=1))
 
 
 def test_benchmark_pooling_first_reports_max_temporal_shape(tmp_path):
-    import torch
-    from torch.utils.data import Dataset
-
-    from audio_benchmark.extractor import extract_representations
-
-    class _VarLenDataset(Dataset):
-        def __init__(self, lengths):
-            self.lengths = lengths
-
-        def __len__(self):
-            return len(self.lengths)
-
-        def __getitem__(self, idx):
-            return {
-                "waveform": torch.randn(1, self.lengths[idx]),
-                "sample_rate": 16000,
-                "metadata": {"label": idx % 2},
-            }
-
-    train_ds = _VarLenDataset([160, 160, 640, 640])
-    test_ds = _VarLenDataset([160, 640])
+    train = VariableLengthDataset([160, 160, 640, 640])
     model = DummyAudioModel(representation_dim=8)
-    bench = AudioBenchmark(
-        dataset=train_ds,
-        testset=test_ds,
+    benchmark = make_benchmark(
+        tmp_path,
         task=GlobalClassificationTask(
             classifier=KNNBenchmarkClassifier(n_neighbors=1), pooling="first"
         ),
-        dataset_name="var_first",
-        cache_dir=tmp_path,
-        enable_cache=True,
+        train_dataset=train,
+        test_dataset=VariableLengthDataset([160, 640]),
     )
-    res = bench.run(
-        model=model, model_name="dm", batch_size=2, device="cpu", show_progress=False
+    results = run(benchmark, model)
+
+    full, _ = extract_representations(
+        model=model, dataset=train, batch_size=4, device="cpu", show_progress=False
     )
-    full_reps, _ = extract_representations(
-        model=model, dataset=train_ds, batch_size=2, device="cpu", show_progress=False
+    assert [r.representations_shape for r in results] == [tuple(f.shape) for f in full]
+
+
+def test_benchmark_rejects_different_representation_counts(monkeypatch, tmp_path):
+    counts = iter([1, 2])
+
+    def fake_extract(model, dataset, **_):
+        reps = [torch.randn(len(dataset), 10, 16) for _ in range(next(counts))]
+        return reps, [{"label": 0, "rep_lengths": [10] * len(reps)}] * len(dataset)
+
+    monkeypatch.setattr(
+        "audio_benchmark.benchmark.extract_representations", fake_extract
     )
-    assert res[0].representations_shape == tuple(full_reps[0].shape)
-    assert res[1].representations_shape == tuple(full_reps[1].shape)
+    benchmark = make_benchmark(tmp_path, enable_cache=False)
+    with pytest.raises(InvalidModelOutputError, match=r"\(1\) does not match .* \(2\)"):
+        run(benchmark, DummyAudioModel())
+
+
+def test_benchmark_result_print_summary(capsys):
+    result = BenchmarkResult(
+        model_name="model_a",
+        dataset_name="dataset_a",
+        task_name="custom_task",
+        metrics={"custom_score": 0.95, "value": 0.95, "normalized_value": 0.95},
+        cached=False,
+        representations_shape=(10, 20, 64),
+        representation_index=0,
+    )
+    result.print_summary()
+    out = capsys.readouterr().out
+    assert "Main Metric (value): 0.9500" in out
+    assert "custom_score" in out

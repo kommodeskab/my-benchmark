@@ -1,6 +1,5 @@
 """VCTK dataset implementation for audio benchmark."""
 
-import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,12 +12,12 @@ class VCTKDataset(Dataset):
     """VCTK corpus audio dataset for speaker and speech benchmarking.
 
     Loads the VCTK dataset from Hugging Face ("badayvedat/VCTK") with accent,
-    age, gender, and transcription text metadata.
+    age, gender, and transcription text metadata. The 'val' split is the Hugging Face
+    "validation" split.
 
     Args:
         split: Dataset split to load ('train' or 'val').
-        data_dir: Optional path or cache directory for dataset storage. If None,
-            uses the DATA_PATH environment variable if set.
+        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
 
     Raises:
         ValueError: If split is not 'train' or 'val'.
@@ -34,16 +33,10 @@ class VCTKDataset(Dataset):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
 
         super().__init__()
-        self.split = split
-        self.data_dir = (
-            str(data_dir) if data_dir is not None else os.getenv("DATA_PATH")
-        )
-
-        hf_split = "validation" if split == "val" else split
         self.dataset = load_dataset(
             "badayvedat/VCTK",
-            split=hf_split,
-            cache_dir=self.data_dir,
+            split="validation" if split == "val" else split,
+            cache_dir=None if data_dir is None else str(data_dir),
         )
 
     def __len__(self) -> int:

@@ -1,6 +1,5 @@
 """Frame-level audio regression task."""
 
-import time
 from typing import Any
 
 import numpy as np
@@ -8,22 +7,31 @@ import torch
 from torch.utils.data import Dataset
 
 from audio_benchmark.dataset import parse_dataset_item, validate_dataset
-from audio_benchmark.exceptions import InvalidDatasetError, TaskError
+from audio_benchmark.exceptions import InvalidDatasetError
 from audio_benchmark.regressors.models import BaseRegressor
-from audio_benchmark.tasks.base import BaseTask, compute_regression_baseline
-from audio_benchmark.tasks.downsampling import (
-    align_features_to_targets,
+from audio_benchmark.tasks.base import (
+    BaseTask,
+    compute_regression_baseline,
+    fit_and_evaluate,
+    normalize_metric,
+)
+from audio_benchmark.tasks.frame_alignment import (
+    build_frame_features,
     parse_frame_targets,
 )
 
 
 class FrameRegressionTask(BaseTask):
-    """Frame-level audio regression task.
+    """Frame-level regression: predict a continuous target for every frame of a clip.
 
-    Evaluates frame-level audio regression by linearly interpolating representation
-    features to match the sequence length of raw continuous targets.
-    Raw ground-truth targets are never modified.
+    Each clip's representations are linearly interpolated to the number of frame
+    targets in its metadata, so targets can have any frame rate. The targets
+    themselves are never resampled.
     """
+
+    metric = "r2"
+    m_min = 0.0
+    m_max = 1.0
 
     def __init__(
         self,
@@ -34,111 +42,80 @@ class FrameRegressionTask(BaseTask):
         """Initialize the FrameRegressionTask.
 
         Args:
-            regressor: Downstream regressor instance conforming to BaseRegressor.
-            name: Identifier for the task.
-            target_key: Metadata key containing per-frame continuous targets (flat torch.Tensor or list).
+            regressor: Downstream regressor applied to individual frames.
+            name: Identifier of the task.
+            target_key: Metadata key holding the per-frame targets (1D torch.Tensor or list).
 
         Raises:
-            TypeError: If regressor is not an instance of BaseRegressor.
+            TypeError: If regressor is not a BaseRegressor.
         """
         super().__init__(name=name)
         if not isinstance(regressor, BaseRegressor):
             raise TypeError(
                 f"regressor must be an instantiated BaseRegressor instance, got {type(regressor).__name__}."
             )
-
         self.regressor = regressor
         self.target_key = target_key
-        self.metric = "r2"
-        self.m_min = 0.0
-        self.m_max = 1.0
 
     def validate_dataset(self, dataset: Dataset) -> None:
-        """Verify that dataset metadata contains valid per-frame continuous targets.
+        """Check that dataset items contain valid numeric per-frame targets.
 
         Args:
-            dataset: PyTorch dataset to validate.
+            dataset: Dataset to validate.
+
+        Raises:
+            InvalidDatasetError: If items are malformed or targets are missing or invalid.
         """
         validate_dataset(dataset, required_metadata_keys=[self.target_key])
-
         parsed = parse_dataset_item(dataset[0])
-        values = parse_frame_targets(
-            parsed["metadata"][self.target_key],
-            key_name=self.target_key,
-        )
-        for idx, val in enumerate(values):
-            try:
-                float(val)
-            except (ValueError, TypeError) as e:
-                raise InvalidDatasetError(
-                    f"Frame target at index {idx} in '{self.target_key}' cannot be converted to float: {val!r}."
-                ) from e
+        self._parse_clip_targets(parsed["metadata"], 0, "Sample")
 
     def _parse_clip_targets(
-        self,
-        meta: dict[str, Any],
-        idx: int,
-        prefix: str = "Sample",
+        self, meta: dict[str, Any], idx: int, prefix: str
     ) -> list[float]:
-        """Extract and convert frame targets for a single clip to floats."""
+        """Return the frame targets of one clip as floats."""
         if self.target_key not in meta:
             raise InvalidDatasetError(
                 f"{prefix} at index {idx} metadata does not contain '{self.target_key}'."
             )
         raw_targets = parse_frame_targets(
-            meta[self.target_key],
-            key_name=self.target_key,
+            meta[self.target_key], key_name=self.target_key
         )
         try:
             return [float(t) for t in raw_targets]
         except (ValueError, TypeError) as e:
-            raise TaskError(
-                f"{prefix} at index {idx} frame target cannot be converted to float: {e}"
+            raise InvalidDatasetError(
+                f"{prefix} at index {idx} frame target in '{self.target_key}' "
+                f"cannot be converted to float: {e}"
             ) from e
+
+    def _flat_targets(self, metadata: list[dict[str, Any]], prefix: str) -> list[float]:
+        """Return all frame targets of a split as one flat list."""
+        return [
+            t
+            for idx, meta in enumerate(metadata)
+            for t in self._parse_clip_targets(meta, idx, prefix)
+        ]
 
     def _prepare_split(
         self,
-        representations: Any,
+        representations: torch.Tensor,
         metadata: list[dict[str, Any]],
         split_name: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Align representations to frame targets for a split."""
+        """Build frame features and flat float32 targets for a split."""
         self._validate_split_lengths(representations, metadata, split_name)
-
         prefix = f"{split_name.capitalize()} sample"
-        clip_lengths: list[int] = []
+
+        clips: list[tuple[int, int, list[bool] | None]] = []
         flat_targets: list[float] = []
         for idx, meta in enumerate(metadata):
-            clip_targets = self._parse_clip_targets(meta, idx, prefix=prefix)
-            clip_lengths.append(len(clip_targets))
-            flat_targets.extend(clip_targets)
+            targets = self._parse_clip_targets(meta, idx, prefix)
+            clips.append((idx, len(targets), None))
+            flat_targets.extend(targets)
 
-        # Pre-allocate once after counting frames to avoid doubling peak RAM during torch.cat.
-        X: torch.Tensor | None = None
-        offset = 0
-        for idx, (meta, target_len) in enumerate(
-            zip(metadata, clip_lengths, strict=True)
-        ):
-            clip_reps = representations[idx]
-            if "rep_length" in meta:
-                clip_reps = clip_reps[: int(meta["rep_length"])]
-            aligned_clip = align_features_to_targets(
-                representations=clip_reps,
-                target_len=target_len,
-            )
-            if X is None:
-                X = torch.empty(
-                    (len(flat_targets), aligned_clip.shape[-1]),
-                    dtype=aligned_clip.dtype,
-                    device=aligned_clip.device,
-                )
-            end = offset + target_len
-            X[offset:end] = aligned_clip
-            offset = end
-
-        assert X is not None
-        y = torch.as_tensor(flat_targets, dtype=torch.float32)
-        return X, y
+        X = build_frame_features(representations, metadata, clips, len(flat_targets))
+        return X, torch.as_tensor(flat_targets, dtype=torch.float32)
 
     def evaluate(
         self,
@@ -147,19 +124,20 @@ class FrameRegressionTask(BaseTask):
         test_representations: torch.Tensor,
         test_metadata: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Align representation features to raw frame targets and evaluate regressor.
-
-        Ground-truth targets are never downsampled or modified. Features are aligned
-        to targets via 1D linear interpolation.
+        """Train the regressor on aligned frame features and score it on the test split.
 
         Args:
-            train_representations: Tensor of shape (N_train, T', C') or sequence of representations.
-            train_metadata: List of metadata dicts corresponding to each train clip.
-            test_representations: Tensor of shape (N_test, T', C') or sequence of representations.
-            test_metadata: List of metadata dicts corresponding to each test clip.
+            train_representations: Tensor of shape (N_train, T', C').
+            train_metadata: Metadata dict for each train clip.
+            test_representations: Tensor of shape (N_test, T', C').
+            test_metadata: Metadata dict for each test clip.
 
         Returns:
             dict[str, Any]: Frame-level regression metrics.
+
+        Raises:
+            TaskError: If representations and metadata are inconsistent.
+            InvalidDatasetError: If frame targets are missing or invalid.
         """
         X_train, y_train = self._prepare_split(
             train_representations, train_metadata, "train"
@@ -167,20 +145,16 @@ class FrameRegressionTask(BaseTask):
         X_test, y_test = self._prepare_split(
             test_representations, test_metadata, "test"
         )
-
-        start_time = time.perf_counter()
-        self.regressor.fit(X_train, y_train)
-        training_time = float(time.perf_counter() - start_time)
-
-        metrics = self.regressor.evaluate(X_test, y_test)
-        train_metrics = self.regressor.evaluate(X_train, y_train)
+        metrics, train_metrics, training_time = fit_and_evaluate(
+            self.regressor, X_train, y_train, X_test, y_test
+        )
         value = float(metrics[self.metric])
 
         return {
             "task": self.name,
             "regressor": self.regressor.__class__.__name__,
             "value": value,
-            "normalized_value": self.normalize_metric(value, self.m_min, self.m_max),
+            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
             "mse": metrics["mse"],
             "rmse": metrics["rmse"],
             "mae": metrics["mae"],
@@ -196,35 +170,25 @@ class FrameRegressionTask(BaseTask):
         dataset: Dataset,
         testset: Dataset | None = None,
     ) -> dict[str, Any]:
-        """Examine the dataset in the context of frame regression.
-
-        Validates the datasets, computes frame target distributions across train and test sets,
-        and computes a trivial baseline (frame target mean predictor) expected metric.
+        """Summarize clip/frame counts and target statistics, with a mean-predictor baseline.
 
         Args:
-            dataset: Audio dataset to examine for training.
-            testset: Optional audio dataset to examine for testing.
+            dataset: Training dataset.
+            testset: Optional test dataset. If None, the baseline is scored on the
+                training dataset.
 
         Returns:
-            dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
+            dict[str, Any]: Dataset statistics and baseline metrics. Target statistics
+                cover train and test frames. 'frame_length' is the number of frame
+                targets in the first training clip.
         """
         train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
-
-        train_targets = [
-            t
-            for idx, meta in enumerate(train_metadata)
-            for t in self._parse_clip_targets(meta, idx)
-        ]
+        train_targets = self._flat_targets(train_metadata, "Train sample")
         test_targets = (
-            [
-                t
-                for idx, meta in enumerate(test_metadata)
-                for t in self._parse_clip_targets(meta, idx)
-            ]
+            self._flat_targets(test_metadata, "Test sample")
             if testset is not None
             else train_targets
         )
-
         train_targets_np = np.array(train_targets, dtype=np.float32)
         test_targets_np = np.array(test_targets, dtype=np.float32)
         all_targets = (
@@ -232,27 +196,24 @@ class FrameRegressionTask(BaseTask):
             if testset is not None
             else train_targets_np
         )
-        frame_len_sample = len(
-            parse_frame_targets(
-                train_metadata[0][self.target_key],
-                key_name=self.target_key,
-            )
-        )
         baseline = compute_regression_baseline(
             train_targets_np, test_targets_np, self.metric, self.m_min, self.m_max
         )
+        frame_length = len(
+            self._parse_clip_targets(train_metadata[0], 0, "Train sample")
+        )
+        num_test_clips = len(test_metadata) if testset is not None else 0
+        num_test_frames = len(test_targets) if testset is not None else 0
 
         return {
             "task": self.name,
-            "total_clips": len(train_metadata)
-            + (len(test_metadata) if testset is not None else 0),
+            "total_clips": len(train_metadata) + num_test_clips,
             "train_clips": len(train_metadata),
-            "test_clips": len(test_metadata) if testset is not None else 0,
-            "frame_length": int(frame_len_sample),
-            "total_frames": len(train_targets)
-            + (len(test_targets) if testset is not None else 0),
+            "test_clips": num_test_clips,
+            "frame_length": frame_length,
+            "total_frames": len(train_targets) + num_test_frames,
             "train_frames": len(train_targets),
-            "test_frames": len(test_targets) if testset is not None else 0,
+            "test_frames": num_test_frames,
             "target_key": self.target_key,
             "target_min": float(np.min(all_targets)),
             "target_max": float(np.max(all_targets)),

@@ -9,12 +9,8 @@ from audio_benchmark.benchmarks.speech_commands import (
     SpeechCommandsClassificationBenchmark,
 )
 from audio_benchmark.benchmarks.timit import (
-    TIMITSpeechDurationRegressionBenchmark,
-)
-from audio_benchmark.benchmarks.timit_phonemes import (
     TIMITPhonemeSequenceModelingBenchmark,
-)
-from audio_benchmark.benchmarks.timit_text import (
+    TIMITSpeechDurationRegressionBenchmark,
     TIMITTextSequenceModelingBenchmark,
 )
 from audio_benchmark.benchmarks.vctk import VCTKGenderClassificationBenchmark

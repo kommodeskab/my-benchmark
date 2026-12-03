@@ -1,3 +1,5 @@
+from pathlib import Path
+
 """Tests for CREMA-D, TIMIT, and Speech Commands dataset implementations."""
 
 from unittest.mock import MagicMock, patch
@@ -180,16 +182,18 @@ class TestSpeechCommandsDataset:
 
     def test_invalid_split_raises(self) -> None:
         with pytest.raises(ValueError, match="split must be one of"):
-            SpeechCommandsDataset(split="unknown")  # type: ignore[arg-type]
+            SpeechCommandsDataset(split="unknown", data_dir="unused")  # type: ignore[arg-type]
 
     @patch("torchaudio.datasets.SPEECHCOMMANDS")
-    def test_output_and_label_encoding(self, mock_torchaudio_sc: MagicMock) -> None:
+    def test_output_and_label_encoding(
+        self, mock_torchaudio_sc: MagicMock, tmp_path: Path
+    ) -> None:
         mock_ds = _create_mock_torchaudio_speechcommands(size=3)
         mock_torchaudio_sc.return_value = mock_ds
 
-        sc = SpeechCommandsDataset(split="train", data_dir="/data/sc", download=False)
+        sc = SpeechCommandsDataset(split="train", data_dir=tmp_path, download=False)
         mock_torchaudio_sc.assert_called_once_with(
-            root="/data/sc",
+            root=str(tmp_path),
             subset="training",
             download=False,
         )
@@ -207,11 +211,13 @@ class TestSpeechCommandsDataset:
         assert meta["utterance_number"] == 0
 
     @patch("torchaudio.datasets.SPEECHCOMMANDS")
-    def test_base_dataset_wrapping(self, mock_torchaudio_sc: MagicMock) -> None:
+    def test_base_dataset_wrapping(
+        self, mock_torchaudio_sc: MagicMock, tmp_path: Path
+    ) -> None:
         mock_ds = _create_mock_torchaudio_speechcommands(size=3)
         mock_torchaudio_sc.return_value = mock_ds
 
-        sc = SpeechCommandsDataset(split="val", download=True)
+        sc = SpeechCommandsDataset(split="val", data_dir=tmp_path, download=True)
         wrapped = BaseDataset(
             dataset=sc,
             dataset_name="sc_val",
@@ -222,17 +228,13 @@ class TestSpeechCommandsDataset:
         assert "label" in item["metadata"]
 
     @patch("torchaudio.datasets.SPEECHCOMMANDS")
-    @patch("audio_benchmark.datasets.speechcommands.os.makedirs")
-    def test_default_data_dir_creates_data_directory(
-        self,
-        mock_makedirs: MagicMock,
-        mock_torchaudio_sc: MagicMock,
-        monkeypatch: pytest.MonkeyPatch,
+    def test_data_dir_is_created(
+        self, mock_torchaudio_sc: MagicMock, tmp_path: Path
     ) -> None:
-        monkeypatch.delenv("DATA_PATH", raising=False)
         mock_torchaudio_sc.return_value = _create_mock_torchaudio_speechcommands(size=1)
-        SpeechCommandsDataset(split="train", data_dir=None)
-        mock_makedirs.assert_called_once_with("./data", exist_ok=True)
+        data_dir = tmp_path / "speech_commands"
+        SpeechCommandsDataset(split="train", data_dir=data_dir, download=False)
+        assert data_dir.is_dir()
 
 
 def _create_mock_hf_vctk_dataset(size: int = 4):

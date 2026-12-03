@@ -1,6 +1,5 @@
 """TIMIT dataset implementation for audio benchmark."""
 
-import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,12 +12,13 @@ class TIMITDataset(Dataset):
     """TIMIT acoustic-phonetic continuous speech corpus dataset.
 
     Loads the TIMIT dataset from Hugging Face ("Andemand11/TIMIT") with speaker,
-    dialect, phonetic, and speech segment metadata.
+    dialect, phonetic, and speech segment metadata. ``speech_start``/``speech_end`` are
+    the first word onset and last word offset in seconds, and ``speech_duration`` is
+    their difference.
 
     Args:
         split: Dataset split to load ('train' or 'test').
-        data_dir: Optional path or cache directory for dataset storage. If None,
-            uses the DATA_PATH environment variable if set.
+        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
 
     Raises:
         ValueError: If split is not 'train' or 'test'.
@@ -34,15 +34,10 @@ class TIMITDataset(Dataset):
             raise ValueError(f"split must be 'train' or 'test', got {split!r}")
 
         super().__init__()
-        self.split = split
-        self.data_dir = (
-            str(data_dir) if data_dir is not None else os.getenv("DATA_PATH")
-        )
-
         self.dataset = load_dataset(
             "Andemand11/TIMIT",
             split=split,
-            cache_dir=self.data_dir,
+            cache_dir=None if data_dir is None else str(data_dir),
         )
 
     def __len__(self) -> int:

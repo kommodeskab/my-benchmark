@@ -13,3 +13,5 @@ wheels/
 .benchmark_cache/
 .pytest_cache/
 *.pt
+.ruff_cache/
+data/

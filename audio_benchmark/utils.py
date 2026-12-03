@@ -14,74 +14,44 @@ from tqdm import tqdm
 
 DEFAULT_CHUNK_BYTES = 64 * 1024 * 1024
 
-_SUPPORTED_FEATURE_DTYPES: dict[Any, np.dtype[Any]] = {
-    "float16": np.dtype(np.float16),
-    torch.float16: np.dtype(np.float16),
-    np.float16: np.dtype(np.float16),
-    np.dtype(np.float16): np.dtype(np.float16),
-    "float32": np.dtype(np.float32),
-    torch.float32: np.dtype(np.float32),
-    np.float32: np.dtype(np.float32),
-    np.dtype(np.float32): np.dtype(np.float32),
-    "float64": np.dtype(np.float64),
-    torch.float64: np.dtype(np.float64),
-    np.float64: np.dtype(np.float64),
-    np.dtype(np.float64): np.dtype(np.float64),
-}
-
-_NUMPY_TO_TORCH_DTYPE: dict[np.dtype[Any], torch.dtype] = {
-    np.dtype(np.float16): torch.float16,
-    np.dtype(np.float32): torch.float32,
-    np.dtype(np.float64): torch.float64,
-}
-
-
-def resolve_feature_dtype(
-    dtype: str | torch.dtype | np.dtype[Any] = "float16",
-) -> np.dtype[Any]:
-    """Resolve a feature storage dtype specification to a supported NumPy dtype.
-
-    Args:
-        dtype: Target floating-point dtype ('float16', 'float32', 'float64', or corresponding
-            torch.dtype / numpy.dtype). Defaults to 'float16'.
-
-    Returns:
-        np.dtype: Resolved NumPy dtype (whose `.name` is 'float16', 'float32', or 'float64').
-
-    Raises:
-        ValueError: If dtype is not one of the supported floating-point dtypes.
-    """
-    key: Any = dtype.strip().lower() if isinstance(dtype, str) else dtype
-    try:
-        resolved = _SUPPORTED_FEATURE_DTYPES.get(key)
-    except TypeError:
-        resolved = None
-    if resolved is None:
-        raise ValueError(
-            f"Unsupported feature dtype {dtype!r}. Supported dtypes are: 'float16', 'float32', 'float64'."
-        )
-    return resolved
-
-
-def resolve_torch_dtype(
-    dtype: str | torch.dtype | np.dtype[Any] = "float16",
-) -> torch.dtype:
-    """Resolve a feature storage dtype specification to its matching PyTorch dtype.
-
-    Args:
-        dtype: Target floating-point dtype ('float16', 'float32', 'float64', or corresponding
-            torch.dtype / numpy.dtype). Defaults to 'float16'.
-
-    Returns:
-        torch.dtype: Matching PyTorch floating-point dtype.
-
-    Raises:
-        ValueError: If dtype is not one of the supported floating-point dtypes.
-    """
-    return _NUMPY_TO_TORCH_DTYPE[resolve_feature_dtype(dtype)]
-
-
+SUPPORTED_FEATURE_DTYPES: tuple[str, ...] = ("float16", "float32", "float64")
 SUPPORTED_POOLING_MODES: tuple[str, ...] = ("mean", "max", "first", "last")
+
+
+def resolve_feature_dtype(dtype: str) -> np.dtype[Any]:
+    """Return the NumPy dtype for a feature storage dtype name.
+
+    Args:
+        dtype: One of 'float16', 'float32' or 'float64'.
+
+    Returns:
+        np.dtype: The corresponding NumPy dtype.
+
+    Raises:
+        ValueError: If dtype is not a supported dtype name.
+    """
+    if not isinstance(dtype, str) or dtype not in SUPPORTED_FEATURE_DTYPES:
+        raise ValueError(
+            f"Unsupported feature dtype {dtype!r}. Supported dtypes are: "
+            f"{', '.join(repr(d) for d in SUPPORTED_FEATURE_DTYPES)}."
+        )
+    return np.dtype(dtype)
+
+
+def validate_pooling(pooling: str) -> None:
+    """Check that a pooling mode is supported.
+
+    Args:
+        pooling: Pooling mode name.
+
+    Raises:
+        ValueError: If pooling is not one of 'mean', 'max', 'first', 'last'.
+    """
+    if pooling not in SUPPORTED_POOLING_MODES:
+        raise ValueError(
+            f"Unknown pooling method '{pooling}'. Choose from "
+            f"{', '.join(repr(m) for m in SUPPORTED_POOLING_MODES)}."
+        )
 
 
 def pool_sequence_tensor(
@@ -100,23 +70,20 @@ def pool_sequence_tensor(
     Raises:
         ValueError: If pooling is not one of the supported modes.
     """
+    validate_pooling(pooling)
     if pooling == "mean":
         return representations.mean(dim=1)
     if pooling == "max":
         return representations.amax(dim=1)
     if pooling == "first":
         return representations[:, 0, :]
-    if pooling == "last":
-        return representations[:, -1, :]
-    raise ValueError(
-        f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
-    )
+    return representations[:, -1, :]
 
 
-def resolve_device(device: str | torch.device | None = "auto") -> torch.device:
+def resolve_device(device: str | torch.device) -> torch.device:
     """Resolve a device specification to a concrete torch.device.
 
-    If 'auto' or None, resolves to 'cuda' when available, otherwise 'cpu'.
+    'auto' resolves to 'cuda' when available, otherwise 'cpu'.
 
     Args:
         device: Device string (e.g. 'auto', 'cpu', 'cuda') or torch.device instance.
@@ -124,7 +91,7 @@ def resolve_device(device: str | torch.device | None = "auto") -> torch.device:
     Returns:
         torch.device: Resolved PyTorch device object.
     """
-    if device is None or device == "auto":
+    if device == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device)
 
@@ -227,7 +194,9 @@ def transform_features_numpy(
 
     num_samples = X.shape[0]
     elements_per_sample = X.numel() // max(1, num_samples)
-    chunk_size = compute_chunk_size(num_samples, elements_per_sample, 4, chunk_bytes)
+    chunk_size = compute_chunk_size(
+        num_samples, elements_per_sample, np.dtype(np.float32).itemsize, chunk_bytes
+    )
     mean = np.asarray(scaler.mean_, dtype=np.float32)
     scale = np.asarray(scaler.scale_, dtype=np.float32)
 
@@ -249,6 +218,21 @@ def _scaler_tensors(
     mean_t = torch.as_tensor(scaler.mean_, dtype=torch.float32, device=device)
     scale_t = torch.as_tensor(scaler.scale_, dtype=torch.float32, device=device)
     return mean_t, scale_t
+
+
+def as_sequence(X: torch.Tensor) -> torch.Tensor:
+    """Return X as a batch of sequences of shape (N, T', C').
+
+    Frame tasks pass one pooled vector per frame, shape (N, C'), to any head; sequence
+    heads treat each such vector as a length-1 sequence.
+
+    Args:
+        X: Features of shape (N, T', C') or (N, C').
+
+    Returns:
+        torch.Tensor: X unchanged if 3D, otherwise X reshaped to (N, 1, C').
+    """
+    return X.unsqueeze(1) if X.ndim == 2 else X
 
 
 class PositionalEncoding(nn.Module):
@@ -317,9 +301,6 @@ class TorchMLP(nn.Module):
         squeeze_output: bool = False,
     ):
         super().__init__()
-        if num_layers < 0:
-            raise ValueError(f"num_layers must be non-negative, got {num_layers}.")
-        self.num_layers = num_layers
         self.squeeze_output = squeeze_output
         layers: list[nn.Module] = []
         cur_dim = in_dim
@@ -372,16 +353,7 @@ class TorchTransformerEncoder(nn.Module):
         squeeze_output: bool = False,
     ):
         super().__init__()
-        if d_model % nhead != 0:
-            raise ValueError(
-                f"d_model ({d_model}) must be divisible by nhead ({nhead})."
-            )
-        if aggregation not in ("cls", "mean"):
-            raise ValueError(
-                f"aggregation must be 'cls' or 'mean', got '{aggregation}'."
-            )
         self.aggregation = aggregation
-        self.d_model = d_model
         self.squeeze_output = squeeze_output
         self.proj: nn.Module = (
             nn.Linear(in_dim, d_model) if in_dim != d_model else nn.Identity()
@@ -415,7 +387,7 @@ class TorchTransformerEncoder(nn.Module):
             torch.Tensor: Output tensor of shape (B, out_dim) or (B,) when squeezed.
         """
         h = self.proj(x)
-        if self.aggregation == "cls" and self.cls_token is not None:
+        if self.cls_token is not None:
             cls = self.cls_token.expand(x.size(0), -1, -1)
             h = torch.cat([cls, h], dim=1)
         h = self.pos_encoder(h)

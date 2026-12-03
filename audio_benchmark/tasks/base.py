@@ -1,5 +1,6 @@
-"""Base interface and shared evaluation helpers for benchmark tasks."""
+"""Base task interface and evaluation helpers shared by the benchmark tasks."""
 
+import time
 from abc import ABC, abstractmethod
 from collections import Counter
 from typing import Any
@@ -16,24 +17,141 @@ from sklearn.metrics import (
 from sklearn.preprocessing import LabelEncoder
 from torch.utils.data import Dataset
 
+from audio_benchmark.classifiers.models import BaseClassifier
 from audio_benchmark.exceptions import TaskError
+from audio_benchmark.regressors.models import BaseRegressor
 from audio_benchmark.utils import (
     DEFAULT_CHUNK_BYTES,
-    SUPPORTED_POOLING_MODES,
     compute_chunk_size,
     pool_sequence_tensor,
 )
 
 
-def fit_label_encoder(labels: list[Any], task_label: str) -> LabelEncoder:
-    """Fit a LabelEncoder and verify that at least 2 distinct classes exist.
+def normalize_metric(value: float, m_min: float, m_max: float) -> float:
+    """Normalize a raw metric value to [0, 1] using its worst and best possible values.
+
+    Computes (value - m_min) / (m_max - m_min), clamped to [0, 1]. Passing m_min > m_max
+    handles metrics where lower is better (e.g. token error rate).
 
     Args:
-        labels: Combined raw labels to fit on.
-        task_label: Human-readable task name prefix used in error messages.
+        value: Raw metric value.
+        m_min: Worst possible metric value.
+        m_max: Best possible metric value.
 
     Returns:
-        LabelEncoder: Fitted scikit-learn LabelEncoder instance.
+        float: Normalized metric value in [0, 1].
+    """
+    normalized = (float(value) - m_min) / (m_max - m_min)
+    return float(min(max(normalized, 0.0), 1.0))
+
+
+def apply_pooling(
+    representations: torch.Tensor,
+    pooling: str,
+    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+) -> torch.Tensor:
+    """Pool representations of shape (N, T', C') over time into (N, C').
+
+    Inputs larger than ``chunk_bytes`` are pooled in sample-wise chunks so that large
+    memory-mapped representations are not paged into RAM all at once.
+
+    Args:
+        representations: Tensor of shape (N, T', C').
+        pooling: Pooling mode ('mean', 'max', 'first', 'last').
+        chunk_bytes: Size threshold in bytes above which chunked pooling is used.
+
+    Returns:
+        torch.Tensor: Pooled tensor of shape (N, C').
+
+    Raises:
+        ValueError: If pooling is unsupported or chunk_bytes is not positive.
+    """
+    num_samples = representations.shape[0]
+    num_channels = representations.shape[2]
+    chunk_size = compute_chunk_size(
+        num_samples,
+        representations.shape[1] * num_channels,
+        representations.element_size(),
+        chunk_bytes,
+    )
+    total_bytes = representations.numel() * representations.element_size()
+    if total_bytes <= chunk_bytes or num_samples <= 1:
+        return pool_sequence_tensor(representations, pooling)
+
+    pooled = torch.empty(
+        (num_samples, num_channels),
+        dtype=representations.dtype,
+        device=representations.device,
+    )
+    for start in range(0, num_samples, chunk_size):
+        end = min(start + chunk_size, num_samples)
+        pooled[start:end] = pool_sequence_tensor(representations[start:end], pooling)
+    return pooled
+
+
+def select_clip_features(
+    model: BaseClassifier | BaseRegressor,
+    representations: torch.Tensor,
+    pooling: str,
+) -> tuple[torch.Tensor, str]:
+    """Return the clip-level features to feed a downstream model, and the pooling used.
+
+    Models with ``accepts_sequence=True`` receive the unpooled sequences. Otherwise
+    representations of shape (N, T', C') are pooled to (N, C'); representations that
+    were already pooled during extraction (2D) are returned unchanged.
+
+    Args:
+        model: Downstream classifier or regressor.
+        representations: Tensor of shape (N, T', C') or pre-pooled (N, C').
+        pooling: Pooling mode ('mean', 'max', 'first', 'last').
+
+    Returns:
+        tuple[torch.Tensor, str]: Features and the name of the pooling applied.
+    """
+    if model.accepts_sequence:
+        return representations, "none (transformer)"
+    if representations.ndim == 2:
+        return representations, pooling
+    return apply_pooling(representations, pooling), pooling
+
+
+def fit_and_evaluate(
+    model: BaseClassifier | BaseRegressor,
+    X_train: torch.Tensor,
+    y_train: torch.Tensor,
+    X_test: torch.Tensor,
+    y_test: torch.Tensor,
+) -> tuple[dict[str, float], dict[str, float], float]:
+    """Fit a downstream model, then evaluate it on the test and train splits.
+
+    Args:
+        model: Downstream classifier or regressor.
+        X_train: Training features.
+        y_train: Training targets.
+        X_test: Test features.
+        y_test: Test targets.
+
+    Returns:
+        tuple[dict[str, float], dict[str, float], float]: Test metrics, train metrics,
+            and training time in seconds.
+    """
+    start_time = time.perf_counter()
+    model.fit(X_train, y_train)
+    training_time = float(time.perf_counter() - start_time)
+    test_metrics = model.evaluate(X_test, y_test)
+    train_metrics = model.evaluate(X_train, y_train)
+    return test_metrics, train_metrics, training_time
+
+
+def fit_label_encoder(labels: list[Any], task_label: str) -> LabelEncoder:
+    """Fit a LabelEncoder and check that at least 2 distinct classes exist.
+
+    Args:
+        labels: Raw labels to fit on.
+        task_label: Task name used in error messages.
+
+    Returns:
+        LabelEncoder: Fitted label encoder.
 
     Raises:
         TaskError: If fewer than 2 distinct classes exist.
@@ -52,16 +170,18 @@ def encode_classification_labels(
     train_labels: list[Any],
     test_labels: list[Any],
     task_label: str,
-) -> tuple[LabelEncoder, torch.Tensor, torch.Tensor]:
-    """Fit a LabelEncoder across train and test labels and return integer tensors.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode raw train and test labels as integer class tensors.
+
+    The encoder is fitted on the union of train and test labels.
 
     Args:
         train_labels: Raw training labels.
         test_labels: Raw test labels.
-        task_label: Human-readable task name prefix used in error messages.
+        task_label: Task name used in error messages.
 
     Returns:
-        tuple[LabelEncoder, torch.Tensor, torch.Tensor]: Fitted encoder, y_train, y_test.
+        tuple[torch.Tensor, torch.Tensor]: Encoded y_train and y_test.
 
     Raises:
         TaskError: If fewer than 2 distinct classes exist.
@@ -69,7 +189,7 @@ def encode_classification_labels(
     encoder = fit_label_encoder(train_labels + test_labels, task_label)
     y_train = torch.as_tensor(encoder.transform(train_labels), dtype=torch.long)
     y_test = torch.as_tensor(encoder.transform(test_labels), dtype=torch.long)
-    return encoder, y_train, y_test
+    return y_train, y_test
 
 
 def compute_classification_baseline(
@@ -80,7 +200,19 @@ def compute_classification_baseline(
     m_min: float,
     m_max: float,
 ) -> tuple[Counter[Any], dict[str, Any]]:
-    """Compute majority-class baseline metrics for classification tasks."""
+    """Compute metrics of a majority-class predictor.
+
+    Args:
+        train_labels: Raw training labels; the majority class is taken from these.
+        test_labels: Raw test labels the baseline is scored on.
+        encoder: Label encoder fitted on all labels.
+        metric: Name of the task's main metric.
+        m_min: Worst possible value of the main metric.
+        m_max: Best possible value of the main metric.
+
+    Returns:
+        tuple[Counter, dict[str, Any]]: Training label counts and baseline metrics.
+    """
     train_counts = Counter(train_labels)
     majority_raw = train_counts.most_common(1)[0][0]
     y_test = encoder.transform(test_labels)
@@ -92,9 +224,7 @@ def compute_classification_baseline(
         "baseline_strategy": "majority_class",
         "baseline_metric": metric,
         "baseline_value": baseline_accuracy,
-        "baseline_normalized_value": BaseTask.normalize_metric(
-            baseline_accuracy, m_min, m_max
-        ),
+        "baseline_normalized_value": normalize_metric(baseline_accuracy, m_min, m_max),
         "baseline_accuracy": baseline_accuracy,
         "baseline_macro_f1": float(
             f1_score(y_test, y_pred_baseline, average="macro", zero_division=0)
@@ -114,22 +244,27 @@ def compute_regression_baseline(
     m_min: float,
     m_max: float,
 ) -> dict[str, Any]:
-    """Compute mean-predictor baseline metrics for regression tasks."""
+    """Compute metrics of a predictor that always outputs the training mean.
+
+    Args:
+        y_train: Training targets.
+        y_test: Test targets the baseline is scored on.
+        metric: Name of the task's main metric.
+        m_min: Worst possible value of the main metric.
+        m_max: Best possible value of the main metric.
+
+    Returns:
+        dict[str, Any]: Baseline metrics.
+    """
     train_mean = float(np.mean(y_train))
     y_pred_baseline = np.full_like(y_test, train_mean)
     baseline_mse = float(mean_squared_error(y_test, y_pred_baseline))
-    try:
-        baseline_r2 = float(r2_score(y_test, y_pred_baseline))
-    except (ValueError, ZeroDivisionError):
-        baseline_r2 = 0.0
-
+    baseline_r2 = float(r2_score(y_test, y_pred_baseline))
     return {
         "baseline_strategy": "mean_predictor",
         "baseline_metric": metric,
         "baseline_value": baseline_r2,
-        "baseline_normalized_value": BaseTask.normalize_metric(
-            baseline_r2, m_min, m_max
-        ),
+        "baseline_normalized_value": normalize_metric(baseline_r2, m_min, m_max),
         "baseline_r2": baseline_r2,
         "baseline_mse": baseline_mse,
         "baseline_rmse": float(np.sqrt(baseline_mse)),
@@ -138,25 +273,36 @@ def compute_regression_baseline(
 
 
 class BaseTask(ABC):
-    """Abstract base class for benchmark tasks."""
+    """Abstract base class for benchmark tasks.
+
+    Attributes:
+        name: Identifier of the task, reported in benchmark results.
+        metric: Name of the main metric reported as ``value``.
+        m_min: Worst possible value of the main metric (used for normalization).
+        m_max: Best possible value of the main metric (used for normalization).
+    """
+
+    metric: str
+    m_min: float
+    m_max: float
 
     def __init__(self, name: str):
-        """Initialize base task.
+        """Initialize the task.
 
         Args:
-            name: Identifier for the task.
+            name: Identifier of the task.
         """
         self.name = name
 
     @abstractmethod
     def validate_dataset(self, dataset: Dataset) -> None:
-        """Validate that the dataset contains necessary metadata and format for this task.
+        """Check that a dataset has the format and metadata this task needs.
 
         Args:
-            dataset: PyTorch dataset.
+            dataset: Dataset to validate.
 
         Raises:
-            InvalidDatasetError: If dataset does not satisfy task requirements.
+            InvalidDatasetError: If the dataset does not satisfy the task requirements.
         """
 
     @abstractmethod
@@ -167,16 +313,19 @@ class BaseTask(ABC):
         test_representations: torch.Tensor,
         test_metadata: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Evaluate representations on this task using explicit train and test sets.
+        """Train a downstream model on train representations and score it on test ones.
 
         Args:
-            train_representations: Tensor of shape (N_train, T', C').
-            train_metadata: List of metadata dicts corresponding to each train sample.
-            test_representations: Tensor of shape (N_test, T', C').
-            test_metadata: List of metadata dicts corresponding to each test sample.
+            train_representations: Tensor of shape (N_train, T', C'), or (N_train, C')
+                if pooled during extraction.
+            train_metadata: Metadata dict for each train sample.
+            test_representations: Tensor of shape (N_test, T', C'), or (N_test, C')
+                if pooled during extraction.
+            test_metadata: Metadata dict for each test sample.
 
         Returns:
-            dict[str, Any]: Dictionary containing evaluation metrics.
+            dict[str, Any]: Metrics, including 'value' (the main metric) and
+                'normalized_value' (the main metric mapped to [0, 1]).
         """
 
     @abstractmethod
@@ -185,25 +334,25 @@ class BaseTask(ABC):
         dataset: Dataset,
         testset: Dataset | None = None,
     ) -> dict[str, Any]:
-        """Examine the dataset in the context of this task.
-
-        Returns dataset characteristics (such as sample counts, class or target
-        statistics) and expected baseline metric performance.
+        """Summarize a dataset for this task and compute a trivial baseline.
 
         Args:
-            dataset: PyTorch dataset for training.
-            testset: Optional PyTorch dataset for testing.
+            dataset: Training dataset.
+            testset: Optional test dataset. If None, the baseline is scored on the
+                training dataset.
 
         Returns:
-            dict[str, Any]: Summary statistics and baseline metrics.
+            dict[str, Any]: Dataset statistics and baseline metrics.
         """
 
     def get_extraction_pooling(self) -> str | None:
-        """Return temporal pooling mode if representations can be pre-pooled during extraction.
+        """Return the pooling mode to apply during extraction, if any.
+
+        Pooling during extraction avoids storing full sequences when the task only
+        needs clip-level features.
 
         Returns:
-            str | None: Pooling mode ('mean', 'max', 'first', 'last') or None if the task
-                requires full sequence representations.
+            str | None: Pooling mode, or None if the task needs full sequences.
         """
         return None
 
@@ -212,7 +361,7 @@ class BaseTask(ABC):
         dataset: Dataset,
         testset: Dataset | None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Validate dataset/testset types and extract metadata lists for examine_data."""
+        """Validate the datasets and return their metadata (test falls back to train)."""
         if not isinstance(dataset, Dataset):
             raise TypeError(
                 f"dataset must be an instance of Dataset, got {type(dataset).__name__}."
@@ -237,7 +386,7 @@ class BaseTask(ABC):
         metadata: list[dict[str, Any]],
         split_name: str,
     ) -> None:
-        """Verify that representations and metadata are non-empty and equal in length."""
+        """Check that representations and metadata are non-empty and equally long."""
         if len(representations) != len(metadata):
             raise TaskError(
                 f"Length mismatch: {len(representations)} {split_name} representations vs "
@@ -248,82 +397,12 @@ class BaseTask(ABC):
 
     @staticmethod
     def extract_metadata(dataset: Dataset) -> list[dict[str, Any]]:
-        """Extract metadata dictionaries from each sample in the dataset.
+        """Return the metadata dict of every sample in a dataset.
 
         Args:
-            dataset: PyTorch dataset.
+            dataset: Dataset whose items contain a 'metadata' dict.
 
         Returns:
-            list[dict[str, Any]]: List of metadata dictionaries.
+            list[dict[str, Any]]: Metadata dicts in dataset order.
         """
         return [dataset[idx]["metadata"] for idx in range(len(dataset))]
-
-    @staticmethod
-    def normalize_metric(value: float, m_min: float, m_max: float) -> float:
-        """Normalize a raw metric value to [0, 1] using theoretical worst/best bounds.
-
-        Computes M_hat = (M - M^min) / (M^max - M^min), clamped to [0.0, 1.0],
-        where M^min is the worst possible value and M^max is the best possible value.
-
-        Args:
-            value: Raw metric value M.
-            m_min: Worst possible metric bound M^min.
-            m_max: Best possible metric bound M^max.
-
-        Returns:
-            float: Normalized metric value in [0.0, 1.0].
-        """
-        normalized = (float(value) - m_min) / (m_max - m_min)
-        return float(min(max(normalized, 0.0), 1.0))
-
-    @staticmethod
-    def apply_pooling(
-        representations: torch.Tensor,
-        pooling: str,
-        chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-    ) -> torch.Tensor:
-        """Apply temporal pooling across representations of shape (N, T', C').
-
-        When the input tensor exceeds ``chunk_bytes`` in size, pooling is performed in
-        sample-wise chunks to avoid paging large memory-mapped representations into RAM
-        all at once.
-
-        Args:
-            representations: Tensor of shape (N, T', C').
-            pooling: Pooling mode ('mean', 'max', 'first', 'last').
-            chunk_bytes: Byte threshold above which chunked pooling is used (default: 64 MiB).
-
-        Returns:
-            torch.Tensor: Pooled 2D feature matrix of shape (N, C').
-
-        Raises:
-            ValueError: If pooling method is unsupported or chunk_bytes is not positive.
-        """
-        if pooling not in SUPPORTED_POOLING_MODES:
-            raise ValueError(
-                f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
-            )
-        num_samples = representations.shape[0]
-        num_channels = representations.shape[2]
-        chunk_size = compute_chunk_size(
-            num_samples,
-            representations.shape[1] * num_channels,
-            representations.element_size(),
-            chunk_bytes,
-        )
-
-        total_bytes = representations.numel() * representations.element_size()
-        if total_bytes <= chunk_bytes or num_samples <= 1:
-            return pool_sequence_tensor(representations, pooling)
-
-        pooled = torch.empty(
-            (num_samples, num_channels),
-            dtype=representations.dtype,
-            device=representations.device,
-        )
-        for start in range(0, num_samples, chunk_size):
-            end = min(start + chunk_size, num_samples)
-            pooled[start:end] = pool_sequence_tensor(
-                representations[start:end], pooling
-            )
-        return pooled

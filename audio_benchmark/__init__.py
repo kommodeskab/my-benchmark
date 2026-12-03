@@ -11,20 +11,15 @@ from audio_benchmark.benchmarks import (
     TIMITTextSequenceModelingBenchmark,
     VCTKGenderClassificationBenchmark,
 )
-from audio_benchmark.cache import RepresentationCache
 from audio_benchmark.classifiers import (
     BaseClassifier,
     KNNBenchmarkClassifier,
-    LinearBenchmarkClassifier,
+    LogisticBenchmarkClassifier,
     MLPBenchmarkClassifier,
+    RidgeBenchmarkClassifier,
     TransformerBenchmarkClassifier,
 )
-from audio_benchmark.dataset import (
-    BaseDataset,
-    deterministic_random_subset,
-    parse_dataset_item,
-    validate_dataset,
-)
+from audio_benchmark.dataset import BaseDataset, validate_dataset
 from audio_benchmark.datasets import (
     CREMADDataset,
     PTDBTUGDataset,
@@ -44,8 +39,8 @@ from audio_benchmark.extractor import extract_representations
 from audio_benchmark.regressors import (
     BaseRegressor,
     KNNBenchmarkRegressor,
-    LinearBenchmarkRegressor,
     MLPBenchmarkRegressor,
+    RidgeBenchmarkRegressor,
     TransformerBenchmarkRegressor,
 )
 from audio_benchmark.tasks import (
@@ -55,13 +50,11 @@ from audio_benchmark.tasks import (
     FrameClassificationTask,
     FrameRegressionTask,
     GlobalClassificationTask,
-    RegressionTask,
+    GlobalRegressionTask,
     SequenceModelingTask,
     TransformerDecoderProbe,
     compute_token_error_rate,
-    levenshtein_distance,
 )
-from audio_benchmark.utils import resolve_device
 
 __all__ = [
     "AudioBenchmark",
@@ -80,20 +73,20 @@ __all__ = [
     "FrameClassificationTask",
     "FrameRegressionTask",
     "GlobalClassificationTask",
+    "GlobalRegressionTask",
     "InvalidDatasetError",
     "InvalidModelError",
     "InvalidModelOutputError",
     "KNNBenchmarkClassifier",
     "KNNBenchmarkRegressor",
-    "LinearBenchmarkClassifier",
-    "LinearBenchmarkRegressor",
+    "LogisticBenchmarkClassifier",
     "MLPBenchmarkClassifier",
     "MLPBenchmarkRegressor",
     "PTDBPitchClassificationBenchmark",
     "PTDBTUGDataset",
     "PTDBVoiceActivityClassificationBenchmark",
-    "RegressionTask",
-    "RepresentationCache",
+    "RidgeBenchmarkClassifier",
+    "RidgeBenchmarkRegressor",
     "SequenceModelingTask",
     "SpeechCommandsClassificationBenchmark",
     "SpeechCommandsDataset",
@@ -108,10 +101,6 @@ __all__ = [
     "VCTKDataset",
     "VCTKGenderClassificationBenchmark",
     "compute_token_error_rate",
-    "deterministic_random_subset",
     "extract_representations",
-    "levenshtein_distance",
-    "parse_dataset_item",
-    "resolve_device",
     "validate_dataset",
 ]

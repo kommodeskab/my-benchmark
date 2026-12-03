@@ -1,6 +1,4 @@
-"""Feature extraction logic using streaming memory-mapped representations."""
-
-from __future__ import annotations
+"""Extraction of model representations into memory-mapped arrays on disk."""
 
 import math
 import os
@@ -18,12 +16,11 @@ from audio_benchmark.dataset import collate_audio_batch, validate_dataset
 from audio_benchmark.exceptions import InvalidModelError, InvalidModelOutputError
 from audio_benchmark.utils import (
     DEFAULT_CHUNK_BYTES,
-    SUPPORTED_POOLING_MODES,
     compute_chunk_size,
     pool_sequence_tensor,
     resolve_device,
     resolve_feature_dtype,
-    resolve_torch_dtype,
+    validate_pooling,
 )
 
 
@@ -34,12 +31,11 @@ def _close_memmap(mm: np.memmap | None) -> None:
 
 
 def _cleanup_temp_file(path_to_delete: Path) -> None:
-    """Safely unlink a temporary memory-mapped file."""
-    if path_to_delete.exists():
-        try:
-            path_to_delete.unlink()
-        except OSError:
-            pass
+    """Delete a temporary memory-mapped file if it still exists."""
+    try:
+        path_to_delete.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _advise_dontneed(paths: list[Path]) -> None:
@@ -54,8 +50,15 @@ def _advise_dontneed(paths: list[Path]) -> None:
             pass
 
 
-def _validate_model_output(output: Any, batch_size: int) -> None:
-    """Validate that model output is a non-empty list of 3D tensors with matching batch size."""
+def _validate_model_output(
+    output: Any, batch_size: int, expected_feature_dims: list[int] | None
+) -> None:
+    """Check that the model returned a non-empty list of (B, C_i, T_i) tensors.
+
+    ``expected_feature_dims`` holds the feature dimensions C_i seen in the first batch, or
+    None for the first batch. Later batches must return the same number of
+    representations with the same feature dimensions.
+    """
     if not isinstance(output, list):
         raise InvalidModelOutputError(
             f"Model must return a list of torch.Tensor, but returned {type(output).__name__}."
@@ -63,6 +66,11 @@ def _validate_model_output(output: Any, batch_size: int) -> None:
     if len(output) == 0:
         raise InvalidModelOutputError(
             "Model must return a non-empty list of torch.Tensor."
+        )
+    if expected_feature_dims is not None and len(output) != len(expected_feature_dims):
+        raise InvalidModelOutputError(
+            f"Inconsistent number of representations returned across batches: "
+            f"expected {len(expected_feature_dims)}, got {len(output)}."
         )
     for rep_idx, rep_tensor in enumerate(output):
         if not isinstance(rep_tensor, torch.Tensor):
@@ -85,28 +93,28 @@ def _validate_model_output(output: Any, batch_size: int) -> None:
                 f"Representation at index {rep_idx} must have non-zero feature and temporal dimensions, "
                 f"got shape {tuple(rep_tensor.shape)}."
             )
+        if (
+            expected_feature_dims is not None
+            and rep_tensor.shape[1] != expected_feature_dims[rep_idx]
+        ):
+            raise InvalidModelOutputError(
+                f"Inconsistent feature dimension at representation index {rep_idx}: "
+                f"expected {expected_feature_dims[rep_idx]}, got {rep_tensor.shape[1]}."
+            )
 
 
-def _resolve_mmap_paths(
-    mmap_path: str | Path | None, num_reps: int
-) -> tuple[list[Path], bool]:
-    """Create or resolve target `.npy` paths for each representation tensor."""
-    if mmap_path is None:
+def _create_mmap_paths(mmap_dir: str | Path | None, num_reps: int) -> list[Path]:
+    """Return one `.npy` path per representation, using temporary files if mmap_dir is None."""
+    if mmap_dir is None:
         paths: list[Path] = []
         for _ in range(num_reps):
             with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:
                 paths.append(Path(tmp.name))
-        return paths, True
+        return paths
 
-    mmap_base = Path(mmap_path)
-    mmap_base.parent.mkdir(parents=True, exist_ok=True)
-    if mmap_base.suffix == ".npy":
-        return [
-            mmap_base.parent / f"{mmap_base.stem}_{i}.npy" for i in range(num_reps)
-        ], False
-
-    mmap_base.mkdir(parents=True, exist_ok=True)
-    return [mmap_base / f"representations_{i}.npy" for i in range(num_reps)], False
+    mmap_dir = Path(mmap_dir)
+    mmap_dir.mkdir(parents=True, exist_ok=True)
+    return [mmap_dir / f"representations_{i}.npy" for i in range(num_reps)]
 
 
 def _resize_memmap(
@@ -115,10 +123,13 @@ def _resize_memmap(
     cursor: int,
     total_samples: int,
     new_t: int,
-    c_prime: int,
+    feature_dim: int,
     np_dtype: np.dtype[Any],
 ) -> np.memmap:
-    """Expand a 3D memmap along the temporal axis in bounded chunks."""
+    """Grow a 3D memmap along the time axis, copying the first ``cursor`` rows in chunks.
+
+    The new file is zero-initialized, so the added time steps act as zero padding.
+    """
     old_t = mm.shape[1]
     mm.flush()
     resized_path = target_path.with_name(f"{target_path.name}.resize")
@@ -128,16 +139,15 @@ def _resize_memmap(
             resized_path,
             mode="w+",
             dtype=np_dtype,
-            shape=(total_samples, new_t, c_prime),
+            shape=(total_samples, new_t, feature_dim),
         )
 
         chunk_size = compute_chunk_size(
-            cursor, new_t * c_prime, np_dtype.itemsize, DEFAULT_CHUNK_BYTES
+            cursor, new_t * feature_dim, np_dtype.itemsize, DEFAULT_CHUNK_BYTES
         )
         for start in range(0, cursor, chunk_size):
             end = min(start + chunk_size, cursor)
             new_mm[start:end, :old_t, :] = mm[start:end]
-            new_mm[start:end, old_t:, :] = 0.0
 
         new_mm.flush()
         # Close underlying mmap handles before replace for cross-platform safety (e.g. Windows).
@@ -154,7 +164,7 @@ def _resize_memmap(
         target_path,
         mode="r+",
         dtype=np_dtype,
-        shape=(total_samples, new_t, c_prime),
+        shape=(total_samples, new_t, feature_dim),
     )
 
 
@@ -163,51 +173,49 @@ def extract_representations(
     dataset: Dataset,
     batch_size: int = 16,
     device: str | torch.device = "auto",
-    num_workers: int = 0,
-    mmap_path: str | Path | None = None,
+    mmap_dir: str | Path | None = None,
     show_progress: bool = True,
-    dtype: str | torch.dtype | np.dtype[Any] = "float16",
+    dtype: str = "float16",
     pooling: str | None = None,
 ) -> tuple[list[torch.Tensor], list[dict[str, Any]]]:
-    """Extract representations from a dataset using a PyTorch representation model.
+    """Extract model representations for every sample of a dataset.
 
-    To support arbitrarily large datasets without host RAM exhaustion, representations
-    are streamed directly into memory-mapped arrays on disk as each batch finishes.
-    The model returns a list of representation tensors of shape (B, C_i, T_i) with
-    sequence length last, which are transposed and returned as a list of memory-mapped
-    tensors of shape (N, T_i, C_i) (or (N, C_i) when ``pooling`` is specified).
+    Representations are streamed batch by batch into memory-mapped ``.npy`` files, so the
+    dataset does not have to fit in RAM. The model must return a list of tensors of shape
+    (B, C_i, T_i); each is stored as (N, T_i, C_i), or as (N, C_i) if ``pooling`` is set.
+    Sequences shorter than the longest one are zero-padded along time.
+
+    Each returned metadata dict is the sample's metadata plus ``audio_length`` (number of
+    audio samples in the batch input) and ``rep_lengths`` (number of valid frames per
+    representation).
 
     Args:
-        model: PyTorch module mapping audio (B, 1, T) to a list of representations (B, C_i, T_i).
-        dataset: Dataset supplying audio samples and metadata.
+        model: Module mapping audio of shape (B, 1, T) to a list of tensors (B, C_i, T_i).
+            It is moved to ``device`` and left there; its training mode is restored.
+        dataset: Dataset returning dicts with 'waveform', 'sample_rate' and 'metadata'.
         batch_size: Batch size for inference.
-        device: Device to run inference on ('auto', 'cpu', 'cuda', etc.).
-        num_workers: Number of workers for DataLoader.
-        mmap_path: Optional explicit filesystem path or directory for the memory-mapped `.npy` files.
-            If None, temporary files are automatically created and cleaned up.
-        show_progress: Whether to display a tqdm progress bar during feature extraction.
-        dtype: Storage dtype for extracted representations ('float16', 'float32', 'float64',
-            or corresponding torch.dtype / numpy.dtype). Defaults to 'float16'.
-        pooling: Optional temporal pooling mode ('mean', 'max', 'first', 'last') applied per batch
-            before storing representations, reducing disk and memory usage to (N, C_i).
+        device: Device to run inference on ('auto', 'cpu', 'cuda', ...).
+        mmap_dir: Directory for the ``representations_<i>.npy`` files. If None, temporary
+            files are used and deleted once the returned tensors are garbage collected.
+        show_progress: Whether to display a progress bar.
+        dtype: Storage dtype: 'float16', 'float32' or 'float64'.
+        pooling: Optional temporal pooling ('mean', 'max', 'first', 'last') applied per batch.
 
     Returns:
-        tuple[list[torch.Tensor], list[dict[str, Any]]]:
-            - representations: List of memory-mapped Tensors of shape (N, T_i, C_i) or (N, C_i).
-            - metadata: List of metadata dicts of length N.
+        tuple[list[torch.Tensor], list[dict[str, Any]]]: Memory-mapped representations, one
+            per model output, and the per-sample metadata (length N).
 
     Raises:
         InvalidModelError: If model is not a torch.nn.Module.
-        InvalidModelOutputError: If model output is not a non-empty list of 3D torch.Tensor objects
-            with shape (B, C', T') or if batch/channel dimensions mismatch.
+        InvalidModelOutputError: If the model output is not a non-empty list of
+            (B, C_i, T_i) tensors, or is inconsistent across batches.
+        InvalidDatasetError: If the dataset is invalid.
         ValueError: If dtype or pooling is unsupported.
     """
     np_dtype = resolve_feature_dtype(dtype)
-    torch_dtype = resolve_torch_dtype(np_dtype)
-    if pooling is not None and pooling not in SUPPORTED_POOLING_MODES:
-        raise ValueError(
-            f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
-        )
+    torch_dtype = getattr(torch, np_dtype.name)
+    if pooling is not None:
+        validate_pooling(pooling)
     if not isinstance(model, torch.nn.Module):
         raise InvalidModelError(
             f"Expected model to be an instance of torch.nn.Module, got {type(model).__name__}."
@@ -227,115 +235,82 @@ def extract_representations(
         dataset,
         batch_size=batch_size,
         shuffle=False,
-        num_workers=num_workers,
         collate_fn=collate_audio_batch,
     )
 
     metadata_list: list[dict[str, Any]] = []
-    is_temp_mmap = False
-    target_mmap_paths: list[Path] = []
+    mmap_paths: list[Path] = []
     mms: list[np.memmap] = []
-    t_primes: list[int] = []
-    c_primes: list[int] = []
+    time_dims: list[int] = []
+    feature_dims: list[int] | None = None
     cursor = 0
-
-    progress_bar = tqdm(
-        dataloader,
-        desc="Extracting features",
-        disable=not show_progress,
-    )
 
     try:
         with torch.inference_mode():
-            for audio_batch, meta_batch in progress_bar:
+            for audio_batch, meta_batch in tqdm(
+                dataloader, desc="Extracting features", disable=not show_progress
+            ):
                 audio_batch = audio_batch.to(target_device)
                 output = model(audio_batch)
-                batch_size_actual = audio_batch.shape[0]
-                _validate_model_output(output, batch_size_actual)
-
-                # Transpose (B, C_i, T_i) -> (B, T_i, C_i) for downstream tasks
+                _validate_model_output(output, audio_batch.shape[0], feature_dims)
                 output = [rep.transpose(1, 2) for rep in output]
 
-                if not mms:
-                    target_mmap_paths, is_temp_mmap = _resolve_mmap_paths(
-                        mmap_path, len(output)
-                    )
-                    for rep_idx, rep_tensor in enumerate(output):
-                        t_init, c_init = rep_tensor.shape[1], rep_tensor.shape[2]
-                        t_primes.append(t_init)
-                        c_primes.append(c_init)
-                        mm_shape = (
-                            (total_samples, c_init)
+                if feature_dims is None:
+                    feature_dims = [rep.shape[2] for rep in output]
+                    time_dims = [rep.shape[1] for rep in output]
+                    mmap_paths = _create_mmap_paths(mmap_dir, len(output))
+                    for path, t, c in zip(mmap_paths, time_dims, feature_dims):
+                        shape = (
+                            (total_samples, c)
                             if pooling is not None
-                            else (total_samples, t_init, c_init)
+                            else (total_samples, t, c)
                         )
                         mms.append(
                             np.lib.format.open_memmap(
-                                target_mmap_paths[rep_idx],
-                                mode="w+",
-                                dtype=np_dtype,
-                                shape=mm_shape,
+                                path, mode="w+", dtype=np_dtype, shape=shape
                             )
                         )
-                elif len(output) != len(mms):
-                    raise InvalidModelOutputError(
-                        f"Inconsistent number of representations returned across batches: "
-                        f"expected {len(mms)}, got {len(output)}."
-                    )
 
+                # Valid frames are estimated from the fraction of the padded batch input
+                # that is real audio, since the model only sees the padded batch.
                 max_audio_len = audio_batch.shape[-1]
-                curr_ts = [rep.shape[1] for rep in output]
+                batch_time_dims = [rep.shape[1] for rep in output]
                 for meta in meta_batch:
-                    audio_len = meta.get("audio_length", max_audio_len)
-                    if max_audio_len > 0 and audio_len < max_audio_len:
+                    audio_len = meta["audio_length"]
+                    if audio_len < max_audio_len:
                         scale = audio_len / max_audio_len
-                        rep_lengths = [
-                            max(1, min(t, math.ceil(scale * t))) for t in curr_ts
+                        meta["rep_lengths"] = [
+                            max(1, min(t, math.ceil(scale * t)))
+                            for t in batch_time_dims
                         ]
                     else:
-                        rep_lengths = list(curr_ts)
-                    meta["rep_lengths"] = rep_lengths
-                    meta["rep_length"] = rep_lengths[0]
+                        meta["rep_lengths"] = list(batch_time_dims)
 
-                end = cursor + batch_size_actual
-                for rep_idx, rep_tensor in enumerate(output):
-                    current_t, current_c = rep_tensor.shape[1], rep_tensor.shape[2]
-                    c_prime = c_primes[rep_idx]
-                    if current_c != c_prime:
-                        raise InvalidModelOutputError(
-                            f"Inconsistent feature dimension at representation index {rep_idx}: "
-                            f"expected {c_prime}, got {current_c}."
-                        )
-
+                end = cursor + audio_batch.shape[0]
+                for rep_idx, rep in enumerate(output):
                     if pooling is not None:
-                        pooled_tensor = pool_sequence_tensor(rep_tensor, pooling)
+                        rep = pool_sequence_tensor(rep, pooling)
                         mms[rep_idx][cursor:end] = (
-                            pooled_tensor.detach()
-                            .to(device="cpu", dtype=torch_dtype)
-                            .numpy()
+                            rep.detach().to(device="cpu", dtype=torch_dtype).numpy()
                         )
                         continue
 
-                    if current_t > t_primes[rep_idx]:
+                    if rep.shape[1] > time_dims[rep_idx]:
                         mms[rep_idx] = _resize_memmap(
                             mm=mms[rep_idx],
-                            target_path=target_mmap_paths[rep_idx],
+                            target_path=mmap_paths[rep_idx],
                             cursor=cursor,
                             total_samples=total_samples,
-                            new_t=current_t,
-                            c_prime=c_prime,
+                            new_t=rep.shape[1],
+                            feature_dim=feature_dims[rep_idx],
                             np_dtype=np_dtype,
                         )
-                        t_primes[rep_idx] = current_t
+                        time_dims[rep_idx] = rep.shape[1]
 
-                    out_np = (
-                        rep_tensor.detach().to(device="cpu", dtype=torch_dtype).numpy()
+                    # Shorter sequences leave the zero-initialized tail as padding.
+                    mms[rep_idx][cursor:end, : rep.shape[1]] = (
+                        rep.detach().to(device="cpu", dtype=torch_dtype).numpy()
                     )
-                    if current_t == t_primes[rep_idx]:
-                        mms[rep_idx][cursor:end] = out_np
-                    else:
-                        mms[rep_idx][cursor:end, :current_t, :] = out_np
-                        mms[rep_idx][cursor:end, current_t:, :] = 0.0
 
                 cursor = end
                 metadata_list.extend(meta_batch)
@@ -343,8 +318,8 @@ def extract_representations(
         for mm in mms:
             _close_memmap(mm)
         del mms
-        if is_temp_mmap:
-            for path in target_mmap_paths:
+        if mmap_dir is None:
+            for path in mmap_paths:
                 _cleanup_temp_file(path)
         raise
     finally:
@@ -355,14 +330,13 @@ def extract_representations(
         _close_memmap(mm)
     del mms
 
-    _advise_dontneed(target_mmap_paths)
+    _advise_dontneed(mmap_paths)
 
-    representations_list: list[torch.Tensor] = []
-    for target_path in target_mmap_paths:
-        mm_read = np.lib.format.open_memmap(target_path, mode="c")
-        rep_tensor = torch.from_numpy(mm_read)
-        if is_temp_mmap:
-            weakref.finalize(rep_tensor, _cleanup_temp_file, target_path)
-        representations_list.append(rep_tensor)
+    representations: list[torch.Tensor] = []
+    for path in mmap_paths:
+        rep_tensor = torch.from_numpy(np.lib.format.open_memmap(path, mode="c"))
+        if mmap_dir is None:
+            weakref.finalize(rep_tensor, _cleanup_temp_file, path)
+        representations.append(rep_tensor)
 
-    return representations_list, metadata_list
+    return representations, metadata_list

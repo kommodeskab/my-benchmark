@@ -1,6 +1,5 @@
 """Frame-level audio classification task."""
 
-import time
 from typing import Any
 
 import torch
@@ -13,21 +12,27 @@ from audio_benchmark.tasks.base import (
     BaseTask,
     compute_classification_baseline,
     encode_classification_labels,
+    fit_and_evaluate,
     fit_label_encoder,
+    normalize_metric,
 )
-from audio_benchmark.tasks.downsampling import (
-    align_features_to_targets,
+from audio_benchmark.tasks.frame_alignment import (
+    build_frame_features,
     parse_frame_targets,
 )
 
 
 class FrameClassificationTask(BaseTask):
-    """Frame-level audio classification task.
+    """Frame-level classification: predict a label for every frame of a clip.
 
-    Evaluates frame-level audio classification by linearly interpolating representation
-    features to match the sequence length of raw ground-truth targets.
-    Raw ground-truth targets are never modified.
+    Each clip's representations are linearly interpolated to the number of frame
+    labels in its metadata, so labels can have any frame rate. The labels themselves
+    are never resampled.
     """
+
+    metric = "accuracy"
+    m_min = 0.0
+    m_max = 1.0
 
     def __init__(
         self,
@@ -39,119 +44,90 @@ class FrameClassificationTask(BaseTask):
         """Initialize the FrameClassificationTask.
 
         Args:
-            classifier: Downstream classifier instance conforming to BaseClassifier.
-            name: Identifier for the task.
-            label_key: Metadata key containing per-frame labels (flat torch.Tensor or list).
-            ignore_label: Optional label value to exclude from training and evaluation
-                (e.g. 0 for unvoiced/silence frames). Defaults to None.
+            classifier: Downstream classifier applied to individual frames.
+            name: Identifier of the task.
+            label_key: Metadata key holding the per-frame labels (1D torch.Tensor or list).
+            ignore_label: Optional label whose frames are excluded from training and
+                evaluation (e.g. 0 for unvoiced frames).
 
         Raises:
-            TypeError: If classifier is not an instance of BaseClassifier.
+            TypeError: If classifier is not a BaseClassifier.
         """
         super().__init__(name=name)
         if not isinstance(classifier, BaseClassifier):
             raise TypeError(
                 f"classifier must be an instantiated BaseClassifier instance, got {type(classifier).__name__}."
             )
-
         self.classifier = classifier
         self.label_key = label_key
         self.ignore_label = ignore_label
-        self.metric = "accuracy"
-        self.m_min = 0.0
-        self.m_max = 1.0
 
     def validate_dataset(self, dataset: Dataset) -> None:
-        """Verify that dataset metadata contains valid per-frame labels.
+        """Check that dataset items contain valid per-frame labels.
 
         Args:
-            dataset: PyTorch dataset to validate.
+            dataset: Dataset to validate.
+
+        Raises:
+            InvalidDatasetError: If items are malformed or labels are missing or invalid.
         """
         validate_dataset(dataset, required_metadata_keys=[self.label_key])
         parsed = parse_dataset_item(dataset[0])
         parse_frame_targets(parsed["metadata"][self.label_key], key_name=self.label_key)
 
+    def _parse_clip_labels(
+        self, meta: dict[str, Any], idx: int, prefix: str
+    ) -> list[Any]:
+        """Return the frame labels of one clip."""
+        if self.label_key not in meta:
+            raise InvalidDatasetError(
+                f"{prefix} at index {idx} metadata does not contain '{self.label_key}'."
+            )
+        return parse_frame_targets(meta[self.label_key], key_name=self.label_key)
+
     def _prepare_split(
         self,
-        representations: Any,
+        representations: torch.Tensor,
         metadata: list[dict[str, Any]],
         split_name: str,
     ) -> tuple[torch.Tensor, list[Any]]:
-        """Align representations to frame targets and filter ignored labels for a split."""
+        """Build frame features and flat labels for a split, dropping ignored frames."""
         self._validate_split_lengths(representations, metadata, split_name)
         prefix = f"{split_name.capitalize()} sample"
 
-        clip_specs: list[tuple[int, int, list[bool] | None]] = []
+        clips: list[tuple[int, int, list[bool] | None]] = []
         flat_labels: list[Any] = []
         for idx, meta in enumerate(metadata):
-            if self.label_key not in meta:
-                raise InvalidDatasetError(
-                    f"{prefix} at index {idx} metadata does not contain '{self.label_key}'."
-                )
-            raw_labels = parse_frame_targets(
-                meta[self.label_key], key_name=self.label_key
-            )
-            target_len = len(raw_labels)
-            mask: list[bool] | None = None
+            labels = self._parse_clip_labels(meta, idx, prefix)
+            num_targets = len(labels)
+            keep: list[bool] | None = None
             if self.ignore_label is not None:
-                mask = [lbl != self.ignore_label for lbl in raw_labels]
-                if not any(mask):
+                keep = [lbl != self.ignore_label for lbl in labels]
+                if not any(keep):
                     continue
-                if all(mask):
-                    mask = None
-                else:
-                    raw_labels = [
-                        lbl for lbl, keep in zip(raw_labels, mask, strict=True) if keep
-                    ]
-            clip_specs.append((idx, target_len, mask))
-            flat_labels.extend(raw_labels)
+                labels = [lbl for lbl, k in zip(labels, keep, strict=True) if k]
+            clips.append((idx, num_targets, keep))
+            flat_labels.extend(labels)
 
-        if self.ignore_label is not None and not flat_labels:
+        if not flat_labels:
             raise TaskError(
                 f"No valid frames remaining after filtering ignore_label={self.ignore_label!r}."
             )
-
-        # Pre-allocate once after counting valid frames to avoid doubling peak RAM during torch.cat.
-        X: torch.Tensor | None = None
-        offset = 0
-        for idx, target_len, mask in clip_specs:
-            clip_reps = representations[idx]
-            if "rep_length" in metadata[idx]:
-                clip_reps = clip_reps[: int(metadata[idx]["rep_length"])]
-            aligned_clip = align_features_to_targets(
-                representations=clip_reps,
-                target_len=target_len,
-            )
-            if mask is not None:
-                aligned_clip = aligned_clip[
-                    torch.tensor(mask, dtype=torch.bool, device=aligned_clip.device)
-                ]
-            if X is None:
-                X = torch.empty(
-                    (len(flat_labels), aligned_clip.shape[-1]),
-                    dtype=aligned_clip.dtype,
-                    device=aligned_clip.device,
-                )
-            end = offset + aligned_clip.shape[0]
-            X[offset:end] = aligned_clip
-            offset = end
-
-        assert X is not None
+        X = build_frame_features(representations, metadata, clips, len(flat_labels))
         return X, flat_labels
 
-    def _extract_filtered_labels(self, metadata: list[dict[str, Any]]) -> list[Any]:
-        """Extract flat frame labels from metadata, applying ignore_label if set."""
-        labels: list[Any] = []
-        for meta in metadata:
-            labels.extend(
-                parse_frame_targets(meta[self.label_key], key_name=self.label_key)
+    def _flat_labels(self, metadata: list[dict[str, Any]], prefix: str) -> list[Any]:
+        """Return all frame labels of a split, without ignored frames."""
+        labels = [
+            lbl
+            for idx, meta in enumerate(metadata)
+            for lbl in self._parse_clip_labels(meta, idx, prefix)
+            if self.ignore_label is None or lbl != self.ignore_label
+        ]
+        if not labels:
+            raise TaskError(
+                f"No valid frames remaining after filtering ignore_label={self.ignore_label!r}."
             )
-        if self.ignore_label is not None:
-            labels = [lbl for lbl in labels if lbl != self.ignore_label]
-            if not labels:
-                raise TaskError(
-                    f"No valid frames remaining after filtering ignore_label={self.ignore_label!r}."
-                )
         return labels
 
     def evaluate(
@@ -161,43 +137,40 @@ class FrameClassificationTask(BaseTask):
         test_representations: torch.Tensor,
         test_metadata: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Align representation features to raw frame targets and evaluate classifier.
-
-        Ground-truth targets are never downsampled or modified. Features are aligned
-        to targets via 1D linear interpolation.
+        """Train the classifier on aligned frame features and score it on the test split.
 
         Args:
-            train_representations: Tensor of shape (N_train, T', C') or sequence of representations.
-            train_metadata: List of metadata dicts corresponding to each train clip.
-            test_representations: Tensor of shape (N_test, T', C') or sequence of representations.
-            test_metadata: List of metadata dicts corresponding to each test clip.
+            train_representations: Tensor of shape (N_train, T', C').
+            train_metadata: Metadata dict for each train clip.
+            test_representations: Tensor of shape (N_test, T', C').
+            test_metadata: Metadata dict for each test clip.
 
         Returns:
             dict[str, Any]: Frame-level classification metrics.
+
+        Raises:
+            TaskError: If inputs are inconsistent, no frames remain after filtering,
+                or fewer than 2 classes exist.
         """
-        X_train, train_flat = self._prepare_split(
+        X_train, train_labels = self._prepare_split(
             train_representations, train_metadata, "train"
         )
-        X_test, test_flat = self._prepare_split(
+        X_test, test_labels = self._prepare_split(
             test_representations, test_metadata, "test"
         )
-        _, y_train, y_test = encode_classification_labels(
-            train_flat, test_flat, "Frame classification"
+        y_train, y_test = encode_classification_labels(
+            train_labels, test_labels, "Frame classification"
         )
-
-        start_time = time.perf_counter()
-        self.classifier.fit(X_train, y_train)
-        training_time = float(time.perf_counter() - start_time)
-
-        metrics = self.classifier.evaluate(X_test, y_test)
-        train_metrics = self.classifier.evaluate(X_train, y_train)
+        metrics, train_metrics, training_time = fit_and_evaluate(
+            self.classifier, X_train, y_train, X_test, y_test
+        )
         value = float(metrics[self.metric])
 
         return {
             "task": self.name,
             "classifier": self.classifier.__class__.__name__,
             "value": value,
-            "normalized_value": self.normalize_metric(value, self.m_min, self.m_max),
+            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
             "accuracy": metrics["accuracy"],
             "macro_f1": metrics["macro_f1"],
             "micro_f1": metrics["micro_f1"],
@@ -210,54 +183,44 @@ class FrameClassificationTask(BaseTask):
         dataset: Dataset,
         testset: Dataset | None = None,
     ) -> dict[str, Any]:
-        """Examine the dataset in the context of frame classification.
-
-        Validates the datasets, computes clip/frame distributions, class counts,
-        and evaluates a trivial baseline (majority frame class) on raw test targets.
+        """Summarize clip/frame counts and class distribution, with a majority-class baseline.
 
         Args:
-            dataset: Audio dataset to examine for training.
-            testset: Optional audio dataset to examine for testing.
+            dataset: Training dataset.
+            testset: Optional test dataset. If None, the baseline is scored on the
+                training dataset.
 
         Returns:
-            dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
+            dict[str, Any]: Dataset statistics and baseline metrics. 'frame_length' is
+                the number of frame labels in the first training clip.
         """
         train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
-        train_labels = self._extract_filtered_labels(train_metadata)
+        train_labels = self._flat_labels(train_metadata, "Train sample")
         test_labels = (
-            self._extract_filtered_labels(test_metadata)
+            self._flat_labels(test_metadata, "Test sample")
             if testset is not None
             else train_labels
         )
-
-        all_labels = train_labels + test_labels if testset is not None else train_labels
-        encoder = fit_label_encoder(all_labels, "Frame classification")
+        encoder = fit_label_encoder(train_labels + test_labels, "Frame classification")
         train_counts, baseline = compute_classification_baseline(
-            train_labels,
-            test_labels,
-            encoder,
-            self.metric,
-            self.m_min,
-            self.m_max,
+            train_labels, test_labels, encoder, self.metric, self.m_min, self.m_max
         )
-        frame_len_sample = len(
-            parse_frame_targets(
-                train_metadata[0][self.label_key], key_name=self.label_key
-            )
+        frame_length = len(
+            self._parse_clip_labels(train_metadata[0], 0, "Train sample")
         )
         classes = [str(c) for c in encoder.classes_]
+        num_test_clips = len(test_metadata) if testset is not None else 0
+        num_test_frames = len(test_labels) if testset is not None else 0
 
         return {
             "task": self.name,
-            "total_clips": len(train_metadata)
-            + (len(test_metadata) if testset is not None else 0),
+            "total_clips": len(train_metadata) + num_test_clips,
             "train_clips": len(train_metadata),
-            "test_clips": len(test_metadata) if testset is not None else 0,
-            "frame_length": int(frame_len_sample),
-            "total_frames": len(train_labels)
-            + (len(test_labels) if testset is not None else 0),
+            "test_clips": num_test_clips,
+            "frame_length": frame_length,
+            "total_frames": len(train_labels) + num_test_frames,
             "train_frames": len(train_labels),
-            "test_frames": len(test_labels) if testset is not None else 0,
+            "test_frames": num_test_frames,
             "num_classes": len(classes),
             "classes": classes,
             "class_counts": {str(c): int(cnt) for c, cnt in train_counts.items()},

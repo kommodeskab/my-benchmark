@@ -1,6 +1,5 @@
-"""Global audio classification task."""
+"""Clip-level audio classification task."""
 
-import time
 from typing import Any
 
 import torch
@@ -13,18 +12,24 @@ from audio_benchmark.tasks.base import (
     BaseTask,
     compute_classification_baseline,
     encode_classification_labels,
+    fit_and_evaluate,
     fit_label_encoder,
+    normalize_metric,
+    select_clip_features,
 )
-from audio_benchmark.utils import SUPPORTED_POOLING_MODES
+from audio_benchmark.utils import validate_pooling
 
 
 class GlobalClassificationTask(BaseTask):
-    """Global classification task: classifying a single label for the entire audio clip.
+    """Clip-level classification: predict one label per audio clip.
 
-    The label is extracted from the metadata dictionary of each sample.
-    The sequence representations (N, T', C') are pooled over time to produce
-    clip-level features (N, C'), which are then classified using an instantiated BaseClassifier.
+    Representations are pooled over time to clip-level features (N, C') before
+    classification, unless the classifier accepts full sequences.
     """
+
+    metric = "accuracy"
+    m_min = 0.0
+    m_max = 1.0
 
     def __init__(
         self,
@@ -36,55 +41,54 @@ class GlobalClassificationTask(BaseTask):
         """Initialize the GlobalClassificationTask.
 
         Args:
-            classifier: Downstream classifier instance conforming to BaseClassifier.
-            name: Identifier for the task.
-            label_key: Key in the sample metadata dictionary containing the target label.
-            pooling: Temporal pooling strategy: 'mean', 'max', 'first', 'last'.
+            classifier: Downstream classifier.
+            name: Identifier of the task.
+            label_key: Metadata key holding the clip label.
+            pooling: Temporal pooling: 'mean', 'max', 'first' or 'last'. Ignored for
+                classifiers that accept full sequences.
 
         Raises:
-            TypeError: If classifier is not an instance of BaseClassifier.
-            ValueError: If pooling is not one of the supported pooling modes.
+            TypeError: If classifier is not a BaseClassifier.
+            ValueError: If pooling is not supported.
         """
         super().__init__(name=name)
         if not isinstance(classifier, BaseClassifier):
             raise TypeError(
                 f"classifier must be an instantiated BaseClassifier instance, got {type(classifier).__name__}."
             )
-        if pooling not in SUPPORTED_POOLING_MODES:
-            raise ValueError(
-                f"Unknown pooling method '{pooling}'. Choose from 'mean', 'max', 'first', 'last'."
-            )
-
+        validate_pooling(pooling)
         self.classifier = classifier
         self.label_key = label_key
         self.pooling = pooling
-        self.metric = "accuracy"
-        self.m_min = 0.0
-        self.m_max = 1.0
 
     def validate_dataset(self, dataset: Dataset) -> None:
-        """Verify that the dataset metadata contains the expected label_key."""
+        """Check that dataset items contain the label key.
+
+        Args:
+            dataset: Dataset to validate.
+
+        Raises:
+            InvalidDatasetError: If items are malformed or the label key is missing.
+        """
         validate_dataset(dataset, required_metadata_keys=[self.label_key])
 
     def get_extraction_pooling(self) -> str | None:
-        """Return pooling mode unless the classifier consumes unpooled sequences."""
-        if getattr(self.classifier, "accepts_sequence", False):
+        """Return the pooling mode, or None if the classifier needs full sequences.
+
+        Returns:
+            str | None: Pooling mode to apply during extraction.
+        """
+        if self.classifier.accepts_sequence:
             return None
         return self.pooling
 
-    def pool_representations(self, representations: torch.Tensor) -> torch.Tensor:
-        """Pool sequence representations (N, T', C') into clip-level features (N, C')."""
-        if representations.ndim == 2:
-            return representations
-        return self.apply_pooling(representations, self.pooling)
-
     def _extract_split_labels(
         self,
-        representations: Any,
+        representations: torch.Tensor,
         metadata: list[dict[str, Any]],
         split_name: str,
     ) -> list[Any]:
-        """Validate split lengths and extract labels from metadata."""
+        """Check split lengths and return the raw labels of a split."""
         self._validate_split_lengths(representations, metadata, split_name)
         labels: list[Any] = []
         for idx, meta in enumerate(metadata):
@@ -102,42 +106,41 @@ class GlobalClassificationTask(BaseTask):
         test_representations: torch.Tensor,
         test_metadata: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Train downstream classifier on pooled representations and return evaluation metrics.
+        """Train the classifier on clip features and score it on the test split.
 
         Args:
-            train_representations: Computed train representations of shape (N_train, T', C').
-            train_metadata: List of metadata dicts corresponding to each train sample.
-            test_representations: Computed test representations of shape (N_test, T', C').
-            test_metadata: List of metadata dicts corresponding to each test sample.
+            train_representations: Tensor of shape (N_train, T', C'), or (N_train, C')
+                if pooled during extraction.
+            train_metadata: Metadata dict for each train clip.
+            test_representations: Tensor of shape (N_test, T', C'), or (N_test, C')
+                if pooled during extraction.
+            test_metadata: Metadata dict for each test clip.
 
         Returns:
-            dict[str, Any]: Dictionary of evaluation results.
+            dict[str, Any]: Classification metrics.
+
+        Raises:
+            TaskError: If inputs are inconsistent or fewer than 2 classes exist.
+            InvalidDatasetError: If a label is missing.
         """
-        raw_train_labels = self._extract_split_labels(
+        train_labels = self._extract_split_labels(
             train_representations, train_metadata, "train"
         )
-        raw_test_labels = self._extract_split_labels(
+        test_labels = self._extract_split_labels(
             test_representations, test_metadata, "test"
         )
-        _, y_train, y_test = encode_classification_labels(
-            raw_train_labels, raw_test_labels, "Global classification"
+        y_train, y_test = encode_classification_labels(
+            train_labels, test_labels, "Global classification"
         )
-
-        if getattr(self.classifier, "accepts_sequence", False):
-            X_train = train_representations
-            X_test = test_representations
-            pooling_name = "none (transformer)"
-        else:
-            X_train = self.pool_representations(train_representations)
-            X_test = self.pool_representations(test_representations)
-            pooling_name = self.pooling
-
-        start_time = time.perf_counter()
-        self.classifier.fit(X_train, y_train)
-        training_time = float(time.perf_counter() - start_time)
-
-        metrics = self.classifier.evaluate(X_test, y_test)
-        train_metrics = self.classifier.evaluate(X_train, y_train)
+        X_train, pooling_name = select_clip_features(
+            self.classifier, train_representations, self.pooling
+        )
+        X_test, _ = select_clip_features(
+            self.classifier, test_representations, self.pooling
+        )
+        metrics, train_metrics, training_time = fit_and_evaluate(
+            self.classifier, X_train, y_train, X_test, y_test
+        )
         value = float(metrics[self.metric])
 
         return {
@@ -145,7 +148,7 @@ class GlobalClassificationTask(BaseTask):
             "classifier": self.classifier.__class__.__name__,
             "pooling": pooling_name,
             "value": value,
-            "normalized_value": self.normalize_metric(value, self.m_min, self.m_max),
+            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
             "accuracy": metrics["accuracy"],
             "macro_f1": metrics["macro_f1"],
             "micro_f1": metrics["micro_f1"],
@@ -158,48 +161,31 @@ class GlobalClassificationTask(BaseTask):
         dataset: Dataset,
         testset: Dataset | None = None,
     ) -> dict[str, Any]:
-        """Examine the dataset in the context of global classification.
-
-        Validates the datasets, checks class distributions across train and test sets,
-        and computes a trivial baseline (majority class guessing) expected metric.
+        """Summarize the class distribution, with a majority-class baseline.
 
         Args:
-            dataset: Audio dataset to examine for training.
-            testset: Optional audio dataset to examine for testing.
+            dataset: Training dataset.
+            testset: Optional test dataset. If None, the baseline is scored on the
+                training dataset.
 
         Returns:
-            dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
+            dict[str, Any]: Dataset statistics and baseline metrics.
         """
         train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
-        raw_train_labels = [m[self.label_key] for m in train_metadata]
-        raw_test_labels = (
-            [m[self.label_key] for m in test_metadata]
-            if testset is not None
-            else raw_train_labels
-        )
-
-        all_labels = (
-            raw_train_labels + raw_test_labels
-            if testset is not None
-            else raw_train_labels
-        )
-        encoder = fit_label_encoder(all_labels, "Global classification")
+        train_labels = [m[self.label_key] for m in train_metadata]
+        test_labels = [m[self.label_key] for m in test_metadata]
+        encoder = fit_label_encoder(train_labels + test_labels, "Global classification")
         train_counts, baseline = compute_classification_baseline(
-            raw_train_labels,
-            raw_test_labels,
-            encoder,
-            self.metric,
-            self.m_min,
-            self.m_max,
+            train_labels, test_labels, encoder, self.metric, self.m_min, self.m_max
         )
         classes = [str(c) for c in encoder.classes_]
+        num_test = len(test_metadata) if testset is not None else 0
 
         return {
             "task": self.name,
-            "total_samples": len(train_metadata)
-            + (len(test_metadata) if testset is not None else 0),
+            "total_samples": len(train_metadata) + num_test,
             "train_samples": len(train_metadata),
-            "test_samples": len(test_metadata) if testset is not None else 0,
+            "test_samples": num_test,
             "num_classes": len(classes),
             "classes": classes,
             "class_counts": {str(c): int(train_counts[c]) for c in encoder.classes_},

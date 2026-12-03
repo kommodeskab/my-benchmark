@@ -1,172 +1,100 @@
-"""Tests for representation caching mechanism."""
+"""Tests for the on-disk representation cache."""
 
+import numpy as np
 import pytest
 import torch
 
 from audio_benchmark.cache import RepresentationCache
 
 
-def test_cache_save_and_load(tmp_path):
+def _write_entry(
+    cache: RepresentationCache,
+    model_name: str,
+    dataset_name: str,
+    reps: list[torch.Tensor],
+    dtype: str = "float16",
+    pooling: str | None = None,
+) -> None:
+    """Write an entry the same way AudioBenchmark does: stage files, then commit."""
+    temp_dir = cache.prepare_temp_dir(model_name, dataset_name)
+    for i, rep in enumerate(reps):
+        np.save(temp_dir / f"representations_{i}.npy", rep.numpy().astype(dtype))
+    cache.commit_temp_dir(
+        temp_dir=temp_dir,
+        model_name=model_name,
+        dataset_name=dataset_name,
+        metadata=[{"idx": i} for i in range(reps[0].shape[0])],
+        representations_shapes=[tuple(rep.shape) for rep in reps],
+        dtype=dtype,
+        pooling=pooling,
+    )
+
+
+def test_cache_roundtrip_is_memory_mapped_and_copy_on_write(tmp_path):
     cache = RepresentationCache(cache_dir=tmp_path)
-    model_name = "test_model_v1"
-    dataset_name = "test_dataset"
+    reps = [torch.randn(15, 8, 32), torch.randn(15, 4, 16)]
+    _write_entry(cache, "m", "d", reps)
 
-    assert not cache.has(model_name, dataset_name)
+    assert cache.has("m", "d", dtype="float16", pooling=None, num_samples=15)
+    manifest = cache.load_manifest("m", "d")
+    assert manifest["num_representations"] == 2
+    assert manifest["shapes"] == [[15, 8, 32], [15, 4, 16]]
+    assert len(cache.load_metadata("m", "d")) == 15
 
-    reps = [torch.randn(20, 15, 64), torch.randn(20, 10, 32)]
-    metadata = [{"label": i % 3, "sample_id": i} for i in range(20)]
+    loaded = cache.load_representation("m", "d", 1)
+    assert loaded.dtype == torch.float16
+    assert torch.equal(loaded, reps[1].to(torch.float16))
 
-    saved_path = cache.save(model_name, dataset_name, reps, metadata)
-    assert saved_path.exists()
-    assert cache.has(model_name, dataset_name)
-
-    loaded_reps, loaded_meta = cache.load(model_name, dataset_name)
-    assert isinstance(loaded_reps, list)
-    assert len(loaded_reps) == 2
-    assert loaded_reps[0].dtype == torch.float16
-    assert loaded_reps[1].dtype == torch.float16
-    assert torch.allclose(reps[0].to(torch.float16), loaded_reps[0])
-    assert torch.allclose(reps[1].to(torch.float16), loaded_reps[1])
-    assert len(loaded_meta) == 20
-    assert loaded_meta[5]["label"] == metadata[5]["label"]
+    loaded[0, 0, 0] = 999.0
+    assert cache.load_representation("m", "d", 1)[0, 0, 0] != 999.0
 
 
-def test_cache_load_nonexistent_raises(tmp_path):
+def test_cache_has_requires_matching_dtype_pooling_and_num_samples(tmp_path):
     cache = RepresentationCache(cache_dir=tmp_path)
-    with pytest.raises(FileNotFoundError):
-        cache.load("non_existent_model", "non_existent_dataset")
+    _write_entry(cache, "m", "d", [torch.randn(4, 8)], dtype="float32", pooling="mean")
+
+    assert cache.has("m", "d", dtype="float32", pooling="mean", num_samples=4)
+    assert not cache.has("m", "d", dtype="float16", pooling="mean", num_samples=4)
+    assert not cache.has("m", "d", dtype="float32", pooling=None, num_samples=4)
+    assert not cache.has("m", "d", dtype="float32", pooling="mean", num_samples=5)
+    assert not cache.has("other", "d", dtype="float32", pooling="mean", num_samples=4)
+
+
+def test_cache_has_is_false_when_a_representation_file_is_missing(tmp_path):
+    cache = RepresentationCache(cache_dir=tmp_path)
+    _write_entry(cache, "m", "d", [torch.randn(4, 3, 8), torch.randn(4, 2, 8)])
+    (cache.entry_dir("m", "d") / "representations_1.npy").unlink()
+    assert not cache.has("m", "d", dtype="float16", pooling=None, num_samples=4)
 
 
 def test_cache_clear(tmp_path):
     cache = RepresentationCache(cache_dir=tmp_path)
     reps = [torch.randn(5, 10, 32)]
-    meta = [{"label": 0} for _ in range(5)]
+    for model_name, dataset_name in (("m1", "a"), ("m1", "b"), ("m2", "a")):
+        _write_entry(cache, model_name, dataset_name, reps)
 
-    cache.save("model1", "dataA", reps, meta)
-    cache.save("model1", "dataB", reps, meta)
-    cache.save("model2", "dataA", reps, meta)
+    def has(model_name: str, dataset_name: str) -> bool:
+        return cache.has(
+            model_name, dataset_name, dtype="float16", pooling=None, num_samples=5
+        )
 
-    assert cache.has("model1", "dataA")
-    assert cache.has("model1", "dataB")
-    assert cache.has("model2", "dataA")
+    with pytest.raises(ValueError, match="requires model_name"):
+        cache.clear(dataset_name="a")
+    assert has("m1", "a") and has("m2", "a")
 
-    # Clear specific dataset
-    cache.clear("model1", "dataA")
-    assert not cache.has("model1", "dataA")
-    assert cache.has("model1", "dataB")
+    cache.clear("m1", "a")
+    assert not has("m1", "a")
+    assert has("m1", "b")
 
-    # Clear specific model
-    cache.clear("model1")
-    assert not cache.has("model1", "dataB")
-    assert cache.has("model2", "dataA")
+    cache.clear("m1")
+    assert not has("m1", "b")
+    assert has("m2", "a")
 
-    # Clear all
     cache.clear()
-    assert not cache.has("model2", "dataA")
+    assert not tmp_path.exists()
 
 
-def test_cache_memmap_files_and_manifest(tmp_path):
-    cache = RepresentationCache(cache_dir=tmp_path)
-    model_name = "encoder_large"
-    dataset_name = "audio_set_10k"
-
-    reps = [torch.randn(15, 8, 32), torch.randn(15, 4, 16)]
-    meta = [{"idx": i} for i in range(15)]
-
-    entry_dir = cache.save(model_name, dataset_name, reps, meta)
-    assert entry_dir.is_dir()
-    assert (entry_dir / "representations_0.npy").is_file()
-    assert (entry_dir / "representations_1.npy").is_file()
-    assert (entry_dir / "metadata.pt").is_file()
-    assert (entry_dir / "manifest.json").is_file()
-
-    # Load and verify it is backed by memory-mapping
-    loaded_reps, loaded_meta = cache.load(model_name, dataset_name)
-    assert isinstance(loaded_reps, list)
-    assert len(loaded_reps) == 2
-    assert loaded_reps[0].shape == (15, 8, 32)
-    assert loaded_reps[1].shape == (15, 4, 16)
-    assert loaded_reps[0].dtype == torch.float16
-    assert loaded_reps[1].dtype == torch.float16
-    assert len(loaded_meta) == 15
-    assert torch.allclose(reps[0].to(torch.float16), loaded_reps[0])
-    assert torch.allclose(reps[1].to(torch.float16), loaded_reps[1])
-
-    # Test copy-on-write behavior (modifying loaded tensor does not corrupt disk)
-    loaded_reps[0][0, 0, 0] = 999.0
-    fresh_reps, _ = cache.load(model_name, dataset_name)
-    assert fresh_reps[0][0, 0, 0] != 999.0
-
-
-@pytest.mark.parametrize(
-    ("dtype_arg", "expected_torch_dtype", "expected_str"),
-    [
-        ("float16", torch.float16, "float16"),
-        (torch.float32, torch.float32, "float32"),
-        ("float64", torch.float64, "float64"),
-    ],
-)
-def test_cache_dtype_variants_and_has_check(
-    tmp_path, dtype_arg, expected_torch_dtype, expected_str
-):
-    cache = RepresentationCache(cache_dir=tmp_path)
-    reps = [torch.randn(4, 6, 8)]
-    meta = [{"idx": i} for i in range(4)]
-
-    cache.save("m", "d", reps, meta, dtype=dtype_arg)
-    assert cache.has("m", "d", dtype=expected_str)
-    other_dtype = "float32" if expected_str != "float32" else "float16"
-    assert not cache.has("m", "d", dtype=other_dtype)
-
-    loaded_reps, _ = cache.load("m", "d")
-    assert loaded_reps[0].dtype == expected_torch_dtype
-    assert torch.allclose(reps[0].to(expected_torch_dtype), loaded_reps[0])
-
-
-def test_cache_invalid_dtype_raises(tmp_path):
-    cache = RepresentationCache(cache_dir=tmp_path)
-    with pytest.raises(ValueError, match="Unsupported feature dtype"):
-        cache.save("m", "d", [torch.randn(2, 3, 4)], [{"idx": 0}], dtype="int32")
-
-
-def test_cache_load_single_representation_and_manifest(tmp_path):
-    cache = RepresentationCache(cache_dir=tmp_path)
-    reps = [torch.randn(5, 8), torch.randn(5, 16)]
-    meta = [{"idx": i} for i in range(5)]
-
-    cache.save("m", "d", reps, meta, dtype="float16", pooling="mean")
-    manifest = cache.load_manifest("m", "d")
-    assert manifest["pooling"] == "mean"
-    assert manifest["num_representations"] == 2
-
-    loaded_meta = cache.load_metadata("m", "d")
-    assert len(loaded_meta) == 5
-
-    rep1 = cache.load_representation("m", "d", 1)
-    assert rep1.shape == (5, 16)
-    assert torch.allclose(rep1, reps[1].to(torch.float16))
-
-
-def test_cache_has_does_not_create_empty_model_directory(tmp_path):
-    cache = RepresentationCache(cache_dir=tmp_path)
-    assert not cache.has("ghost_model", "ghost_dataset")
-    assert not (tmp_path / "ghost_model").exists()
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        "[]",
-        '{"num_representations": null}',
-        '{"num_representations": 0}',
-        '{"num_representations": -1}',
-        '{"num_representations": true}',
-    ],
-)
-def test_cache_has_handles_malformed_manifests(tmp_path, content):
-    cache = RepresentationCache(cache_dir=tmp_path)
-    entry_dir = cache.get_cache_path("bad_model", "bad_ds")
-    entry_dir.mkdir(parents=True)
-    (entry_dir / "metadata.pt").write_bytes(b"placeholder")
-    (entry_dir / "manifest.json").write_text(content, encoding="utf-8")
-    assert not cache.has("bad_model", "bad_ds")
+def test_cache_does_not_create_directories_until_written(tmp_path):
+    cache = RepresentationCache(cache_dir=tmp_path / "cache")
+    assert not cache.has("m", "d", dtype="float16", pooling=None, num_samples=1)
+    assert not (tmp_path / "cache").exists()

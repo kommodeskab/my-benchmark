@@ -32,7 +32,10 @@ def compute_token_error_rate(
     references: Sequence[Sequence[Any]],
     hypotheses: Sequence[Sequence[Any]],
 ) -> tuple[float, float]:
-    """Compute Token Error Rate (PER/CER) and Exact Sequence Accuracy.
+    """Compute the token error rate and the exact-match sequence accuracy.
+
+    The token error rate is the total edit distance divided by the total reference
+    length (e.g. phoneme or word error rate).
 
     Args:
         references: Collection of ground truth reference token sequences.
@@ -55,19 +58,21 @@ def compute_token_error_rate(
 
 
 class Vocabulary:
-    """Vocabulary mapping between raw tokens and contiguous integer indices.
-
-    Args:
-        sequences: Collection of token sequences used to build the vocabulary.
-    """
+    """Mapping between raw tokens and contiguous integer IDs (sorted token order)."""
 
     def __init__(self, sequences: Sequence[Sequence[Any]]):
+        """Build the vocabulary from all tokens in the given sequences.
+
+        Args:
+            sequences: Token sequences used to build the vocabulary.
+        """
         self.tokens: list[Any] = sorted({tok for seq in sequences for tok in seq})
         self.token_to_id: dict[Any, int] = {
             tok: idx for idx, tok in enumerate(self.tokens)
         }
 
     def __len__(self) -> int:
+        """Return the number of distinct tokens."""
         return len(self.tokens)
 
     def encode(self, sequence: Sequence[Any]) -> list[int]:
@@ -89,5 +94,13 @@ class Vocabulary:
 
         Returns:
             list[Any]: List of corresponding original tokens.
+
+        Raises:
+            ValueError: If an ID is outside [0, vocabulary size).
         """
-        return [self.tokens[idx] for idx in indices if 0 <= idx < len(self.tokens)]
+        for idx in indices:
+            if not 0 <= idx < len(self.tokens):
+                raise ValueError(
+                    f"Token ID {idx} is out of range for a vocabulary of size {len(self.tokens)}."
+                )
+        return [self.tokens[idx] for idx in indices]

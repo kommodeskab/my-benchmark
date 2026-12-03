@@ -1,7 +1,6 @@
 """PTDB-TUG dataset implementation for pitch tracking and VAD benchmarks."""
 
 import math
-import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,18 +8,30 @@ import torch
 from datasets import load_dataset
 from torch.utils.data import Dataset, random_split
 
+# Approximate f0 range of human speech, used for clamping and cents binning.
+F0_MIN_HZ = 55.0
+F0_MAX_HZ = 550.0
+# Hop between consecutive f0/voicing annotation frames.
+FRAME_STRIDE_MS = 10.0
+# Unvoiced frames kept on each side of the voiced region when trimming a clip.
+VOICED_PADDING_FRAMES = 10
+
 
 class PTDBTUGDataset(Dataset):
     """PTDB-TUG audio dataset for pitch tracking and voice activity benchmarks.
 
     Loads the PTDB-TUG dataset from Hugging Face ("gilkeyio/ptdb-tug") and provides
-    deterministic train and validation splits with pre-computed pitch and voicing targets.
+    deterministic 80/20 train and validation splits of its single "train" split.
+
+    Each clip is trimmed to its voiced region plus ``VOICED_PADDING_FRAMES`` frames on
+    each side. Targets are given per 10 ms annotation frame: voice activity (0/1), f0 in
+    Hz, pitch in cents above 55 Hz (-inf when unvoiced), and a pitch class (0 = unvoiced,
+    1..num_bins = equal-width cents bins over 55-550 Hz).
 
     Args:
         split: Dataset split to load ('train' or 'val').
         num_bins: Number of voiced pitch bins for cents-based classification. Defaults to 10.
-        data_dir: Optional path or cache directory for dataset storage. If None,
-            uses the DATA_PATH environment variable if set.
+        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
         seed: Random seed used for deterministic 80/20 train/val split. Defaults to 42.
 
     Raises:
@@ -41,27 +52,17 @@ class PTDBTUGDataset(Dataset):
             raise ValueError(f"num_bins must be a positive integer, got {num_bins!r}")
 
         super().__init__()
-        self.split = split
         self.num_bins = num_bins
-        self.seed = seed
-        self.data_dir = (
-            str(data_dir) if data_dir is not None else os.getenv("DATA_PATH")
-        )
-
-        # Approximated f0 range for human speech, used for binning
-        self.fmax = 550.0
-        self.fmin = 55.0
-        max_cents = 1200.0 * math.log2(self.fmax / self.fmin)
+        max_cents = 1200.0 * math.log2(F0_MAX_HZ / F0_MIN_HZ)
         self.bin_width = max_cents / float(num_bins)
-        self.stride_ms = 10.0
 
         full_dataset = load_dataset(
             "gilkeyio/ptdb-tug",
-            cache_dir=self.data_dir,
+            cache_dir=None if data_dir is None else str(data_dir),
             split="train",
         )
 
-        generator = torch.Generator().manual_seed(self.seed)
+        generator = torch.Generator().manual_seed(seed)
         trainset, valset = random_split(full_dataset, [0.8, 0.2], generator=generator)
 
         self.dataset = trainset if split == "train" else valset
@@ -95,20 +96,22 @@ class PTDBTUGDataset(Dataset):
         f0_data = torch.as_tensor(item["f0_data"], dtype=torch.float32)
 
         voice_activity = f0_data[:, 1]
-        f0_values = torch.clamp(f0_data[:, 0], min=0.0, max=self.fmax)
+        f0_values = torch.clamp(f0_data[:, 0], min=0.0, max=F0_MAX_HZ)
 
-        # Find first and last non-zero voice activity frames (with 10-frame padding)
         non_zero_indices = torch.nonzero(voice_activity, as_tuple=False).flatten()
         if len(non_zero_indices) == 0:
             start_index = 0
             end_index = len(voice_activity) - 1
         else:
-            start_index = max(int(non_zero_indices[0].item()) - 10, 0)
+            start_index = max(
+                int(non_zero_indices[0].item()) - VOICED_PADDING_FRAMES, 0
+            )
             end_index = min(
-                int(non_zero_indices[-1].item()) + 10, len(voice_activity) - 1
+                int(non_zero_indices[-1].item()) + VOICED_PADDING_FRAMES,
+                len(voice_activity) - 1,
             )
 
-        stride_samples = int(self.stride_ms / 1000.0 * sample_rate)
+        stride_samples = int(FRAME_STRIDE_MS / 1000.0 * sample_rate)
         start_sample = start_index * stride_samples
         end_sample = min(waveform.shape[-1], (end_index + 1) * stride_samples)
 
@@ -116,10 +119,9 @@ class PTDBTUGDataset(Dataset):
         voice_activity = voice_activity[start_index : end_index + 1]
         f0_values = f0_values[start_index : end_index + 1]
 
-        # Compute pitch in cents and discrete pitch bins (0 = unvoiced, 1..num_bins = voiced)
         is_voiced = voice_activity > 0.0
-        f0_voiced = torch.clamp(f0_values, min=self.fmin, max=self.fmax)
-        cents_voiced = 1200.0 * torch.log2(f0_voiced / self.fmin)
+        f0_voiced = torch.clamp(f0_values, min=F0_MIN_HZ, max=F0_MAX_HZ)
+        cents_voiced = 1200.0 * torch.log2(f0_voiced / F0_MIN_HZ)
 
         cents = torch.where(
             is_voiced, cents_voiced, torch.full_like(f0_values, float("-inf"))

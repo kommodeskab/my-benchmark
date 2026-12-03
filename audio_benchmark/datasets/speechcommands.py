@@ -45,16 +45,25 @@ SPEECHCOMMANDS_LABELS: tuple[str, ...] = (
     "zero",
 )
 
+_SPLIT_TO_SUBSET: dict[str, str] = {
+    "train": "training",
+    "val": "validation",
+    "test": "testing",
+}
+_LABEL_TO_INDEX: dict[str, int] = {
+    label: index for index, label in enumerate(SPEECHCOMMANDS_LABELS)
+}
+
 
 class SpeechCommandsDataset(Dataset):
     """Speech Commands dataset for spoken command classification benchmarking.
 
-    Uses `torchaudio.datasets.SPEECHCOMMANDS` to load 35 spoken command words.
+    Uses ``torchaudio.datasets.SPEECHCOMMANDS`` (v0.02, official split lists) to load
+    35 spoken command words. The label is the index of the word in ``SPEECHCOMMANDS_LABELS``.
 
     Args:
         split: Dataset split to load ('train', 'val', or 'test').
-        data_dir: Optional path to data storage directory. If None,
-            uses the DATA_PATH environment variable or './data'.
+        data_dir: Root directory of the torchaudio dataset. Created if it does not exist.
         download: Whether to download dataset files if not already present. Defaults to True.
 
     Raises:
@@ -64,40 +73,22 @@ class SpeechCommandsDataset(Dataset):
     def __init__(
         self,
         split: Literal["train", "val", "test"],
-        data_dir: str | Path | None = None,
+        data_dir: str | Path,
         download: bool = True,
     ) -> None:
         """Initialize SpeechCommandsDataset."""
-        split_map: dict[str, str] = {
-            "train": "training",
-            "val": "validation",
-            "test": "testing",
-        }
-        if split not in split_map:
+        if split not in _SPLIT_TO_SUBSET:
             raise ValueError(
-                f"split must be one of {list(split_map.keys())}, got {split!r}"
+                f"split must be one of {list(_SPLIT_TO_SUBSET)}, got {split!r}"
             )
 
         super().__init__()
-        self.split = split
-        resolved_root = (
-            str(data_dir)
-            if data_dir is not None
-            else (os.getenv("DATA_PATH") or "./data")
-        )
-        if resolved_root == "./data":
-            os.makedirs(resolved_root, exist_ok=True)
-        self.data_dir = resolved_root
-        self.download = download
-
+        os.makedirs(data_dir, exist_ok=True)
         self.dataset = torchaudio.datasets.SPEECHCOMMANDS(
-            root=self.data_dir,
-            subset=split_map[split],
+            root=str(data_dir),
+            subset=_SPLIT_TO_SUBSET[split],
             download=download,
         )
-        self.label_to_index: dict[str, int] = {
-            label: index for index, label in enumerate(SPEECHCOMMANDS_LABELS)
-        }
 
     def __len__(self) -> int:
         """Return the number of samples in the split.
@@ -123,7 +114,7 @@ class SpeechCommandsDataset(Dataset):
         waveform, sample_rate, label_string, speaker_id, utterance_number = (
             self.dataset[idx]
         )
-        label = self.label_to_index[label_string]
+        label = _LABEL_TO_INDEX[label_string]
 
         return {
             "waveform": waveform,

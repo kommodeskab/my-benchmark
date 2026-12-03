@@ -1,6 +1,7 @@
 """Downstream regression models for audio representation benchmarking."""
 
 from abc import ABC, abstractmethod
+from typing import Self
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ from torch import nn
 from audio_benchmark.utils import (
     TorchMLP,
     TorchTransformerEncoder,
+    as_sequence,
     fit_feature_scaler,
     predict_torch_model,
     resolve_device,
@@ -31,10 +33,17 @@ def _standardize_targets(y: torch.Tensor) -> tuple[torch.Tensor, float, float]:
 
 
 class BaseRegressor(ABC):
-    """Abstract base class for downstream benchmark regressors."""
+    """Abstract base class for downstream benchmark regressors.
+
+    Attributes:
+        accepts_sequence: If True, the task passes unpooled sequences of shape
+            (N, T', C') to ``fit``/``predict``. If False, features are pooled to (N, C) first.
+    """
+
+    accepts_sequence: bool = False
 
     @abstractmethod
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "BaseRegressor":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Train the regressor on representation features X and continuous targets y.
 
         Args:
@@ -42,7 +51,7 @@ class BaseRegressor(ABC):
             y: Target continuous values of shape (N,).
 
         Returns:
-            BaseRegressor: Fitted regressor instance.
+            The fitted regressor instance.
         """
 
     @abstractmethod
@@ -87,12 +96,13 @@ class BaseRegressor(ABC):
         }
 
 
-class LinearBenchmarkRegressor(BaseRegressor):
-    """Linear / Ridge downstream regressor.
+class RidgeBenchmarkRegressor(BaseRegressor):
+    """Ridge downstream regressor (scikit-learn ``Ridge``).
 
     Args:
-        alpha: Regularization strength for Ridge regression (larger values specify stronger regularization).
-        random_state: Seed used by the random number generator.
+        alpha: Regularization strength (larger values specify stronger regularization).
+        random_state: Seed passed to ``Ridge``. Only used by the 'sag'/'saga' solvers,
+            which the default 'auto' solver does not select for dense inputs.
         normalize_features: Whether to standardize input features to zero mean and unit variance.
     """
 
@@ -108,7 +118,7 @@ class LinearBenchmarkRegressor(BaseRegressor):
         self.scaler: StandardScaler | None = None
         self.model = Ridge(alpha=alpha, random_state=random_state, copy_X=False)
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "LinearBenchmarkRegressor":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Fit the linear regressor on features X and targets y.
 
         Args:
@@ -116,7 +126,7 @@ class LinearBenchmarkRegressor(BaseRegressor):
             y: Target continuous values of shape (N,).
 
         Returns:
-            LinearBenchmarkRegressor: Fitted regressor instance.
+            The fitted regressor instance.
         """
         self.scaler = fit_feature_scaler(X) if self.normalize_features else None
         X_np = transform_features_numpy(X, self.scaler)
@@ -166,7 +176,7 @@ class KNNBenchmarkRegressor(BaseRegressor):
             n_neighbors=n_neighbors, metric=metric, weights=weights
         )
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "KNNBenchmarkRegressor":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Fit the KNN regressor on features X and targets y.
 
         Args:
@@ -174,12 +184,19 @@ class KNNBenchmarkRegressor(BaseRegressor):
             y: Target continuous values of shape (N,).
 
         Returns:
-            KNNBenchmarkRegressor: Fitted regressor instance.
+            The fitted regressor instance.
+
+        Raises:
+            ValueError: If there are fewer training samples than n_neighbors.
         """
+        if X.shape[0] < self.n_neighbors:
+            raise ValueError(
+                f"KNNBenchmarkRegressor needs at least n_neighbors={self.n_neighbors} "
+                f"training samples, got {X.shape[0]}."
+            )
         self.scaler = fit_feature_scaler(X) if self.normalize_features else None
         X_np = transform_features_numpy(X, self.scaler)
         y_np = y.detach().cpu().numpy().ravel()
-        self.model.n_neighbors = min(self.n_neighbors, len(X_np))
         self.model.fit(X_np, y_np)
         return self
 
@@ -239,10 +256,10 @@ class MLPBenchmarkRegressor(BaseRegressor):
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
         self.model: TorchMLP | None = None
-        self.y_mean: float = 0.0
-        self.y_std: float = 1.0
+        self.y_mean: float | None = None
+        self.y_std: float | None = None
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "MLPBenchmarkRegressor":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Train the MLP regressor on features X and targets y.
 
         Args:
@@ -250,7 +267,7 @@ class MLPBenchmarkRegressor(BaseRegressor):
             y: Target continuous values of shape (N,).
 
         Returns:
-            MLPBenchmarkRegressor: Fitted regressor instance.
+            The fitted regressor instance.
         """
         X_t = X.detach()
         self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
@@ -276,7 +293,7 @@ class MLPBenchmarkRegressor(BaseRegressor):
             weight_decay=self.weight_decay,
             device=self.device,
             show_progress=self.show_progress,
-            desc="Training MLPRegressor",
+            desc="Training MLPBenchmarkRegressor",
             scaler=self.scaler,
         )
         return self
@@ -369,10 +386,10 @@ class TransformerBenchmarkRegressor(BaseRegressor):
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
         self.model: TorchTransformerEncoder | None = None
-        self.y_mean: float = 0.0
-        self.y_std: float = 1.0
+        self.y_mean: float | None = None
+        self.y_std: float | None = None
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "TransformerBenchmarkRegressor":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Train the transformer regressor on representation sequences X and targets y.
 
         Args:
@@ -380,11 +397,9 @@ class TransformerBenchmarkRegressor(BaseRegressor):
             y: Target continuous values of shape (N,).
 
         Returns:
-            TransformerBenchmarkRegressor: Fitted regressor instance.
+            The fitted regressor instance.
         """
-        X_t = X.detach()
-        if X_t.ndim == 2:
-            X_t = X_t.unsqueeze(1)
+        X_t = as_sequence(X.detach())
         self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
         y_norm, self.y_mean, self.y_std = _standardize_targets(y)
 
@@ -411,7 +426,7 @@ class TransformerBenchmarkRegressor(BaseRegressor):
             weight_decay=self.weight_decay,
             device=self.device,
             show_progress=self.show_progress,
-            desc="Training TransformerRegressor",
+            desc="Training TransformerBenchmarkRegressor",
             scaler=self.scaler,
         )
         return self
@@ -430,12 +445,9 @@ class TransformerBenchmarkRegressor(BaseRegressor):
         """
         if self.model is None:
             raise RuntimeError("Regressor has not been fitted yet.")
-        X_t = X.detach()
-        if X_t.ndim == 2:
-            X_t = X_t.unsqueeze(1)
         preds = predict_torch_model(
             model=self.model,
-            X=X_t,
+            X=as_sequence(X.detach()),
             batch_size=self.batch_size,
             device=self.device,
             scaler=self.scaler,

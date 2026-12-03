@@ -10,6 +10,7 @@ from torch.utils.data import Dataset, Subset
 from audio_benchmark.exceptions import InvalidDatasetError
 
 _FRAME_PAD_VALUES: dict[str, int | float] = {"frame_targets": 0.0, "frame_labels": 0}
+_NUM_SAMPLES_TO_VALIDATE = 5
 
 
 def validate_subset_args(max_size: int | None, seed: int) -> None:
@@ -132,15 +133,16 @@ def parse_dataset_item(item: Any) -> dict[str, Any]:
 def validate_dataset(
     dataset: Any,
     required_metadata_keys: Sequence[str] | None = None,
-    num_samples_to_check: int = 5,
 ) -> None:
-    """Validate that a user-supplied dataset satisfies benchmark requirements.
+    """Validate that a dataset satisfies the benchmark requirements.
+
+    Checks that the dataset is non-empty and that its first few items are well-formed
+    (see ``parse_dataset_item``) and contain the required metadata keys.
 
     Args:
         dataset: The PyTorch-like dataset object.
         required_metadata_keys: Optional list of keys that must exist in metadata
             (e.g., ['label'] for classification, ['target'] for regression).
-        num_samples_to_check: Number of samples at the start of the dataset to check.
 
     Raises:
         InvalidDatasetError: If validation fails.
@@ -154,8 +156,7 @@ def validate_dataset(
     if length == 0:
         raise InvalidDatasetError("Dataset is empty (len == 0).")
 
-    samples_to_check = min(length, max(1, num_samples_to_check))
-    for idx in range(samples_to_check):
+    for idx in range(min(length, _NUM_SAMPLES_TO_VALIDATE)):
         try:
             item = dataset[idx]
         except Exception as e:
@@ -178,44 +179,45 @@ def validate_dataset(
 def collate_audio_batch(
     batch: Sequence[Any],
 ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
-    """Collate a batch of raw dataset items into a batched audio tensor and metadata list.
+    """Collate dataset items into a zero-padded audio batch and a list of metadata dicts.
 
-    Audio tensors are padded along the time dimension if lengths differ, resulting
-    in shape (B, 1, max_T).
+    Each metadata dict is copied and gets ``audio_length``, the number of audio samples of
+    the item's waveform before batch padding.
 
     Args:
         batch: List of items from dataset.
 
     Returns:
-        tuple[torch.Tensor, list[dict[str, Any]]]: Batched audio (B, 1, T) and metadata dicts.
+        tuple[torch.Tensor, list[dict[str, Any]]]: Batched audio (B, 1, max_T) and metadata dicts.
     """
     parsed_items = [parse_dataset_item(item) for item in batch]
     audios = [item["waveform"] for item in parsed_items]
-    metadatas = []
-    for item in parsed_items:
-        meta = dict(item["metadata"])
-        meta.setdefault("audio_length", item["waveform"].shape[-1])
-        metadatas.append(meta)
-
+    metadatas = [
+        {**item["metadata"], "audio_length": item["waveform"].shape[-1]}
+        for item in parsed_items
+    ]
     max_len = max(audio.shape[-1] for audio in audios)
     padded_audios = [
-        torch.nn.functional.pad(a, (0, max_len - a.shape[-1]))
-        if a.shape[-1] < max_len
-        else a
-        for a in audios
+        torch.nn.functional.pad(a, (0, max_len - a.shape[-1])) for a in audios
     ]
     return torch.stack(padded_audios, dim=0), metadatas
 
 
 class BaseDataset(Dataset):
-    """Wrapper dataset that resamples audio, normalizes waveforms, and pads or crops audio and frame metadata.
+    """Dataset wrapper that resamples, normalizes, and crops or pads audio.
 
-    Wraps an underlying dataset that returns dictionaries containing 'waveform' of shape (1, T),
-    'sample_rate', and 'metadata'. Resamples audio to `sample_rate`, optionally normalizes audio
-    samples to zero mean and unit variance, and pads or crops to `length` samples. When resampling
-    audio, dictionary sample timestamps are scaled while uniform sequence targets are left
-    unchanged. When cropping or padding to `length`, dictionary timestamps >= length are dropped,
-    and uniform sequence targets are sliced or padded to match.
+    Wraps a dataset returning dicts with 'waveform' of shape (1, T), 'sample_rate' and
+    'metadata'. Each item is processed in this order:
+
+    1. Resample to ``sample_rate``.
+    2. Crop to ``length`` samples if longer.
+    3. Normalize to zero mean and unit variance (if ``normalize``).
+    4. Zero-pad to ``length`` samples if shorter.
+
+    Frame-level metadata ('frame_labels', 'frame_targets') is cropped or padded along with
+    the audio. Lists keep their frame rate; dicts keyed by sample index are rescaled on
+    resampling and entries beyond ``length`` are dropped. The processed metadata includes
+    ``audio_length``, the waveform length after padding.
 
     Args:
         dataset: Underlying PyTorch-compatible dataset.
@@ -238,27 +240,11 @@ class BaseDataset(Dataset):
         length: int | None = None,
         normalize: bool = True,
     ) -> None:
-        """Initialize the BaseDataset wrapper.
-
-        Args:
-            dataset: Underlying PyTorch dataset.
-            dataset_name: Explicit identifier name for the dataset.
-            sample_rate: Target audio sampling rate in Hz.
-            length: Target audio length in samples (None for no padding/cropping).
-            normalize: Whether to normalize audio samples to mean 0 and standard deviation 1. Defaults to True.
-
-        Raises:
-            TypeError: If normalize is not a boolean.
-            ValueError: If dataset_name is not a non-empty string, or sample_rate/length are not positive integers.
-            InvalidDatasetError: If dataset does not implement __len__ and __getitem__.
-        """
         super().__init__()
         if not (hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__")):
             raise InvalidDatasetError(
                 f"Wrapped dataset must implement __len__ and __getitem__, got {type(dataset).__name__}."
             )
-        if isinstance(dataset, (str, bytes)):
-            raise InvalidDatasetError("Wrapped dataset cannot be a string or bytes.")
         if not isinstance(dataset_name, str) or not dataset_name.strip():
             raise ValueError("dataset_name must be a non-empty string.")
         if (
@@ -279,8 +265,7 @@ class BaseDataset(Dataset):
             )
 
         self.dataset = dataset
-        self.dataset_name = dataset_name.strip()
-        self.name = self.dataset_name
+        self.dataset_name = dataset_name
         self.sample_rate = sample_rate
         self.length = length
         self.normalize = normalize

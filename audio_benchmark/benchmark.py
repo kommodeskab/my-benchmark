@@ -1,4 +1,4 @@
-"""Main Audio Representation Benchmark suite runner."""
+"""Benchmark runner: extract representations, then fit and score a downstream task."""
 
 import copy
 import gc
@@ -7,13 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 from audio_benchmark.cache import RepresentationCache
 from audio_benchmark.dataset import BaseDataset
-from audio_benchmark.exceptions import InvalidModelOutputError
+from audio_benchmark.exceptions import InvalidModelError, InvalidModelOutputError
 from audio_benchmark.extractor import extract_representations
 from audio_benchmark.tasks.base import BaseTask
 from audio_benchmark.utils import resolve_feature_dtype
@@ -21,15 +20,16 @@ from audio_benchmark.utils import resolve_feature_dtype
 
 @dataclass
 class BenchmarkResult:
-    """Stores the outcome of a benchmark execution.
+    """Outcome of evaluating one model representation on a benchmark.
 
     Attributes:
         model_name: Identifier of the representation model.
-        dataset_name: Identifier of the dataset.
+        dataset_name: Name of the training split the head was fitted on.
         task_name: Identifier of the executed benchmark task.
-        metrics: Dictionary of metric names and numeric results.
-        cached: Whether representations were retrieved from cache.
-        representations_shape: Shape tuple of the extracted representations (N, T_i, D_i).
+        metrics: Metric names mapped to their values. Always contains "value" (the task's
+            main metric) and "normalized_value" (main metric mapped to [0, 1], higher is better).
+        cached: Whether the representations of both splits were loaded from the cache.
+        representations_shape: Unpooled shape (N, T_i, C_i) of the training representations.
         representation_index: Index of the evaluated representation in the model's output list.
     """
 
@@ -39,20 +39,24 @@ class BenchmarkResult:
     metrics: dict[str, Any]
     cached: bool
     representations_shape: tuple[int, ...]
-    representation_index: int = 0
+    representation_index: int
 
     @property
     def value(self) -> Any:
-        """Primary result metric value for the benchmark task."""
-        return self.metrics.get("value")
+        """Main metric value of the task."""
+        return self.metrics["value"]
 
     @property
     def normalized_value(self) -> Any:
-        """Normalized primary result metric value in [0, 1] for the benchmark task."""
-        return self.metrics.get("normalized_value")
+        """Main metric value mapped to [0, 1], where higher is better."""
+        return self.metrics["normalized_value"]
 
     def print_summary(self) -> None:
-        """Log a formatted summary table to stdout."""
+        """Print a formatted summary of the result to stdout."""
+
+        def fmt(v: Any) -> str:
+            return f"{v:.4f}" if isinstance(v, float) else str(v)
+
         print("-------------------- Benchmark Results --------------------")
         print(f"  Model:           {self.model_name}")
         print(f"  Dataset:         {self.dataset_name}")
@@ -60,191 +64,146 @@ class BenchmarkResult:
         print(f"  Rep Index:       {self.representation_index}")
         print(f"  Cached Reps:     {self.cached}")
         print(f"  Rep Shape:       {self.representations_shape}")
-        for key, label in (
-            ("value", "Main Metric (value)"),
-            ("normalized_value", "Normalized Metric (normalized_value)"),
-        ):
-            if key in self.metrics:
-                val = self.metrics[key]
-                formatted = f"{val:.4f}" if isinstance(val, float) else str(val)
-                print(f"  {label}: {formatted}")
+        print(f"  Main Metric (value): {fmt(self.value)}")
+        print(f"  Normalized Metric (normalized_value): {fmt(self.normalized_value)}")
         print("  Metrics:")
         for k, v in self.metrics.items():
-            if k in ("value", "normalized_value"):
-                continue
-            formatted = f"{v:.4f}" if isinstance(v, float) else str(v)
-            print(f"    {k:20s}: {formatted}")
+            if k not in ("value", "normalized_value"):
+                print(f"    {k:20s}: {fmt(v)}")
         print("-----------------------------------------------------------")
 
 
 class AudioBenchmark:
-    """Benchmark suite for evaluating audio representation learning models."""
+    """Evaluate audio representation models on a downstream task.
+
+    For each model, representations of the train and test splits are extracted (and optionally
+    cached on disk). The task's downstream head is then fitted and scored once per
+    representation the model returns.
+
+    Args:
+        train_dataset: Dataset the downstream head is fitted on.
+        test_dataset: Dataset the downstream head is scored on.
+        task: Downstream task to evaluate.
+        train_name: Name of the training split. Used as cache key and reported in results.
+        test_name: Name of the test split. Used as cache key.
+        cache_dir: Directory for cached representations.
+        enable_cache: Whether to cache extracted representations in ``cache_dir``.
+
+    Raises:
+        TypeError: If task is not a BaseTask instance.
+        ValueError: If train_name or test_name is not a non-empty string, or if they are equal.
+        InvalidDatasetError: If either dataset does not satisfy the task's requirements.
+    """
 
     def __init__(
         self,
-        dataset: Dataset,
-        testset: Dataset,
+        train_dataset: Dataset,
+        test_dataset: Dataset,
         task: BaseTask,
-        dataset_name: str,
-        testset_name: str | None = None,
+        train_name: str,
+        test_name: str,
         cache_dir: str | Path = ".benchmark_cache",
         enable_cache: bool = True,
     ) -> None:
-        """Initialize the benchmark suite with datasets, task, and cache settings.
-
-        Args:
-            dataset: Audio dataset returning samples and metadata for training.
-            testset: Audio dataset returning samples and metadata for testing.
-            task: Task to evaluate on (must be an instance of BaseTask).
-            dataset_name: Explicit name for the dataset.
-            testset_name: Optional explicit name for the test dataset. If not provided,
-                defaults to f"{dataset_name}_test" (with train dataset as f"{dataset_name}_train").
-            cache_dir: Filesystem directory for caching representations.
-            enable_cache: Whether to use caching for computed representations.
-
-        Raises:
-            TypeError: If task is not an instance of BaseTask, or if dataset/testset is None.
-            ValueError: If dataset_name is not a non-empty string.
-        """
-        if dataset is None:
-            raise TypeError(
-                "dataset must be an instantiated Dataset instance, got None. "
-                "AudioBenchmark requires both dataset and testset to be explicitly passed."
-            )
-        if testset is None:
-            raise TypeError(
-                "testset must be an instantiated Dataset instance, got None. "
-                "AudioBenchmark requires both dataset and testset to be explicitly passed."
-            )
         if not isinstance(task, BaseTask):
             raise TypeError(
                 f"task must be an instance of BaseTask, got {type(task).__name__}."
             )
-        if not isinstance(dataset_name, str) or not dataset_name.strip():
-            raise ValueError("dataset_name must be a non-empty string.")
+        for arg_name, name in (("train_name", train_name), ("test_name", test_name)):
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(
+                    f"{arg_name} must be a non-empty string, got {name!r}."
+                )
+        if train_name == test_name:
+            raise ValueError(
+                f"train_name and test_name must differ, both are {train_name!r}."
+            )
+        task.validate_dataset(train_dataset)
+        task.validate_dataset(test_dataset)
 
-        dataset_name = dataset_name.strip()
-        if testset_name is not None and testset_name.strip():
-            resolved_dataset_name = dataset_name
-            resolved_testset_name = testset_name.strip()
-        else:
-            resolved_dataset_name = f"{dataset_name}_train"
-            resolved_testset_name = f"{dataset_name}_test"
-
-        task.validate_dataset(dataset)
-        task.validate_dataset(testset)
-
-        self.dataset = dataset
-        self.testset = testset
+        self.train_dataset = train_dataset
+        self.test_dataset = test_dataset
         self.task = task
-        self.dataset_name = dataset_name
-        self.testset_name = testset_name
-        self.resolved_dataset_name = resolved_dataset_name
-        self.resolved_testset_name = resolved_testset_name
-        self.cache_dir = Path(cache_dir)
-        self.enable_cache = enable_cache
-        self.cache = RepresentationCache(cache_dir=self.cache_dir)
+        self.train_name = train_name
+        self.test_name = test_name
+        self.cache = RepresentationCache(cache_dir) if enable_cache else None
 
-    def _resolve_extraction_pooling(self) -> str | None:
-        """Return task pooling mode when per-batch pooling during extraction is exact."""
+    def _extraction_pooling(self) -> str | None:
+        """Return the task's pooling mode if it can be applied per batch during extraction.
+
+        Pooling per batch is only exact when zero-padding within a batch cannot affect the
+        result: either every clip has the same length, or only the first frame is used.
+        """
         pooling = self.task.get_extraction_pooling()
         if pooling is None:
             return None
-        has_fixed_length = (
-            isinstance(self.dataset, BaseDataset)
-            and self.dataset.length is not None
-            and isinstance(self.testset, BaseDataset)
-            and self.testset.length is not None
+        has_fixed_length = all(
+            isinstance(ds, BaseDataset) and ds.length is not None
+            for ds in (self.train_dataset, self.test_dataset)
         )
         return pooling if pooling == "first" or has_fixed_length else None
 
-    def _ensure_cached_representations(
-        self,
+    @staticmethod
+    def _extract_to_cache(
+        cache: RepresentationCache,
         model: torch.nn.Module,
         model_name: str,
         dataset: Dataset,
-        resolved_name: str,
+        split_name: str,
         batch_size: int,
         device: str | torch.device,
         force_recompute: bool,
         show_progress: bool,
-        dtype_name: str,
-        desired_pooling: str | None,
+        dtype: str,
+        pooling: str | None,
     ) -> tuple[int, list[dict[str, Any]], bool]:
-        """Ensure representations are cached on disk without keeping all layer tensors open."""
-        if not force_recompute and self.cache.has(
-            model_name, resolved_name, dtype=dtype_name
-        ):
-            manifest = self.cache.load_manifest(model_name, resolved_name)
-            cached_pooling = manifest.get("pooling")
-            if cached_pooling is None or cached_pooling == desired_pooling:
-                metadata = self.cache.load_metadata(model_name, resolved_name)
-                return int(manifest.get("num_representations", 1)), metadata, True
+        """Extract representations into the cache unless a matching entry exists.
 
-        temp_dir = self.cache.prepare_temp_dir(model_name, resolved_name)
+        Returns:
+            tuple[int, list[dict[str, Any]], bool]: Number of representations, per-sample
+                metadata, and whether the entry was already cached.
+        """
+        if not force_recompute and cache.has(
+            model_name,
+            split_name,
+            dtype=dtype,
+            pooling=pooling,
+            num_samples=len(dataset),
+        ):
+            manifest = cache.load_manifest(model_name, split_name)
+            metadata = cache.load_metadata(model_name, split_name)
+            return manifest["num_representations"], metadata, True
+
+        temp_dir = cache.prepare_temp_dir(model_name, split_name)
         try:
             representations, metadata = extract_representations(
                 model=model,
                 dataset=dataset,
                 batch_size=batch_size,
                 device=device,
-                mmap_path=temp_dir / "representations.npy",
+                mmap_dir=temp_dir,
                 show_progress=show_progress,
-                dtype=dtype_name,
-                pooling=desired_pooling,
+                dtype=dtype,
+                pooling=pooling,
             )
             shapes = [tuple(rep.shape) for rep in representations]
             del representations
             gc.collect()
 
-            self.cache.commit_temp_dir(
+            cache.commit_temp_dir(
                 temp_dir=temp_dir,
                 model_name=model_name,
-                dataset_name=resolved_name,
+                dataset_name=split_name,
                 metadata=metadata,
                 representations_shapes=shapes,
-                dtype=dtype_name,
-                pooling=desired_pooling,
+                dtype=dtype,
+                pooling=pooling,
             )
             return len(shapes), metadata, False
         except BaseException:
             if temp_dir.exists():
                 shutil.rmtree(temp_dir)
             raise
-
-    @staticmethod
-    def _resolve_representation_shape(
-        rep: torch.Tensor,
-        metadata: list[dict[str, Any]],
-        rep_idx: int,
-    ) -> tuple[int, ...]:
-        """Return the unpooled 3D shape (N, T_i, D_i) when a representation was pre-pooled."""
-        if rep.ndim == 2 and metadata:
-            rep_lengths = [
-                int(meta["rep_lengths"][rep_idx])
-                for meta in metadata
-                if "rep_lengths" in meta and rep_idx < len(meta["rep_lengths"])
-            ]
-            if rep_lengths:
-                return (int(rep.shape[0]), max(rep_lengths), int(rep.shape[1]))
-        return tuple(rep.shape)
-
-    @staticmethod
-    def _prepare_metadata_for_rep(
-        metadata: list[dict[str, Any]],
-        rep_idx: int,
-        default_t: int,
-    ) -> list[dict[str, Any]]:
-        """Slice metadata rep_length for a specific representation index."""
-        prepared: list[dict[str, Any]] = []
-        for meta in metadata:
-            meta_copy = dict(meta)
-            if "rep_lengths" in meta and rep_idx < len(meta["rep_lengths"]):
-                meta_copy["rep_length"] = meta["rep_lengths"][rep_idx]
-            elif "rep_length" not in meta_copy:
-                meta_copy["rep_length"] = default_t
-            prepared.append(meta_copy)
-        return prepared
 
     def run(
         self,
@@ -254,90 +213,90 @@ class AudioBenchmark:
         device: str | torch.device = "auto",
         force_recompute: bool = False,
         show_progress: bool = True,
-        dtype: str | torch.dtype | np.dtype[Any] = "float16",
+        dtype: str = "float16",
     ) -> list[BenchmarkResult]:
-        """Run representation extraction and benchmark evaluation for a model on train and test datasets.
+        """Extract representations for both splits and evaluate the task on each of them.
+
+        Cached representations are keyed by ``model_name`` and split name. Reusing a
+        ``model_name`` after changing the model's weights returns stale representations
+        unless ``force_recompute`` is True.
 
         Args:
-            model: PyTorch representation learning model mapping (B, 1, T) to a list of (B, C_i, T_i).
-            model_name: User-specified identifier for the representation model.
+            model: Module mapping audio of shape (B, 1, T) to a list of tensors (B, C_i, T_i).
+            model_name: Identifier of the model, used as cache key.
             batch_size: Batch size for representation extraction.
-            device: Device to run representation model on ('auto', 'cpu', 'cuda', etc.).
-            force_recompute: If True, bypass cache and recompute representations.
-            show_progress: Whether to display a tqdm progress bar during feature extraction.
-            dtype: Storage dtype for extracted representations ('float16', 'float32', 'float64',
-                or corresponding torch.dtype / numpy.dtype). Defaults to 'float16'.
+            device: Device for extraction ('auto', 'cpu', 'cuda', ...). The model is moved there.
+            force_recompute: If True, ignore cached representations and extract again.
+            show_progress: Whether to display progress bars.
+            dtype: Storage dtype of the representations: 'float16', 'float32' or 'float64'.
 
         Returns:
-            list[BenchmarkResult]: A list of benchmark results, one for each representation in the model output list.
+            list[BenchmarkResult]: One result per representation returned by the model.
 
         Raises:
-            TypeError: If model is None.
-            InvalidModelOutputError: If number of representations differs between train and test splits.
-            ValueError: If dtype is not a supported floating-point dtype.
+            InvalidModelError: If model is not a torch.nn.Module.
+            InvalidModelOutputError: If the model returns a different number of
+                representations for the train and test splits.
+            ValueError: If dtype is not supported.
         """
-        if model is None:
-            raise TypeError(
-                "model must be an instantiated torch.nn.Module instance, got None."
+        if not isinstance(model, torch.nn.Module):
+            raise InvalidModelError(
+                f"model must be a torch.nn.Module, got {type(model).__name__}."
             )
-        dtype_name = resolve_feature_dtype(dtype).name
-        desired_pooling = self._resolve_extraction_pooling()
+        resolve_feature_dtype(dtype)
+        pooling = self._extraction_pooling()
 
-        train_reps: list[torch.Tensor] = []
-        test_reps: list[torch.Tensor] = []
-
-        if self.enable_cache:
-            num_train_reps, train_meta, train_cached = (
-                self._ensure_cached_representations(
-                    model=model,
-                    model_name=model_name,
-                    dataset=self.dataset,
-                    resolved_name=self.resolved_dataset_name,
-                    batch_size=batch_size,
-                    device=device,
-                    force_recompute=force_recompute,
-                    show_progress=show_progress,
-                    dtype_name=dtype_name,
-                    desired_pooling=desired_pooling,
-                )
+        if self.cache is None:
+            train_reps, train_meta = extract_representations(
+                model=model,
+                dataset=self.train_dataset,
+                batch_size=batch_size,
+                device=device,
+                mmap_dir=None,
+                show_progress=show_progress,
+                dtype=dtype,
+                pooling=pooling,
             )
-            num_test_reps, test_meta, test_cached = self._ensure_cached_representations(
+            test_reps, test_meta = extract_representations(
+                model=model,
+                dataset=self.test_dataset,
+                batch_size=batch_size,
+                device=device,
+                mmap_dir=None,
+                show_progress=show_progress,
+                dtype=dtype,
+                pooling=pooling,
+            )
+            num_train_reps, num_test_reps = len(train_reps), len(test_reps)
+            cached = False
+        else:
+            num_train_reps, train_meta, train_cached = self._extract_to_cache(
+                cache=self.cache,
                 model=model,
                 model_name=model_name,
-                dataset=self.testset,
-                resolved_name=self.resolved_testset_name,
+                dataset=self.train_dataset,
+                split_name=self.train_name,
                 batch_size=batch_size,
                 device=device,
                 force_recompute=force_recompute,
                 show_progress=show_progress,
-                dtype_name=dtype_name,
-                desired_pooling=desired_pooling,
+                dtype=dtype,
+                pooling=pooling,
+            )
+            num_test_reps, test_meta, test_cached = self._extract_to_cache(
+                cache=self.cache,
+                model=model,
+                model_name=model_name,
+                dataset=self.test_dataset,
+                split_name=self.test_name,
+                batch_size=batch_size,
+                device=device,
+                force_recompute=force_recompute,
+                show_progress=show_progress,
+                dtype=dtype,
+                pooling=pooling,
             )
             cached = train_cached and test_cached
-        else:
-            train_reps, train_meta = extract_representations(
-                model=model,
-                dataset=self.dataset,
-                batch_size=batch_size,
-                device=device,
-                mmap_path=None,
-                show_progress=show_progress,
-                dtype=dtype_name,
-                pooling=desired_pooling,
-            )
-            test_reps, test_meta = extract_representations(
-                model=model,
-                dataset=self.testset,
-                batch_size=batch_size,
-                device=device,
-                mmap_path=None,
-                show_progress=show_progress,
-                dtype=dtype_name,
-                pooling=desired_pooling,
-            )
-            num_train_reps = len(train_reps)
-            num_test_reps = len(test_reps)
-            cached = False
 
         if num_train_reps != num_test_reps:
             raise InvalidModelOutputError(
@@ -347,34 +306,32 @@ class AudioBenchmark:
 
         results: list[BenchmarkResult] = []
         for rep_idx in range(num_train_reps):
-            if self.enable_cache:
-                train_rep = self.cache.load_representation(
-                    model_name, self.resolved_dataset_name, rep_idx
-                )
-                test_rep = self.cache.load_representation(
-                    model_name, self.resolved_testset_name, rep_idx
-                )
-            else:
+            if self.cache is None:
                 train_rep = train_reps.pop(0)
                 test_rep = test_reps.pop(0)
+            else:
+                train_rep = self.cache.load_representation(
+                    model_name, self.train_name, rep_idx
+                )
+                test_rep = self.cache.load_representation(
+                    model_name, self.test_name, rep_idx
+                )
 
-            rep_shape = self._resolve_representation_shape(
-                train_rep, train_meta, rep_idx
-            )
-            test_shape = self._resolve_representation_shape(
-                test_rep, test_meta, rep_idx
-            )
+            if train_rep.ndim == 2:
+                rep_shape = (
+                    train_rep.shape[0],
+                    max(meta["rep_lengths"][rep_idx] for meta in train_meta),
+                    train_rep.shape[1],
+                )
+            else:
+                rep_shape = tuple(train_rep.shape)
 
-            task_clone = copy.deepcopy(self.task)
-            metrics = task_clone.evaluate(
+            task = copy.deepcopy(self.task)
+            metrics = task.evaluate(
                 train_representations=train_rep,
-                train_metadata=self._prepare_metadata_for_rep(
-                    train_meta, rep_idx, rep_shape[1]
-                ),
+                train_metadata=_metadata_for_representation(train_meta, rep_idx),
                 test_representations=test_rep,
-                test_metadata=self._prepare_metadata_for_rep(
-                    test_meta, rep_idx, test_shape[1]
-                ),
+                test_metadata=_metadata_for_representation(test_meta, rep_idx),
             )
 
             del train_rep, test_rep
@@ -383,7 +340,7 @@ class AudioBenchmark:
             results.append(
                 BenchmarkResult(
                     model_name=model_name,
-                    dataset_name=self.resolved_dataset_name,
+                    dataset_name=self.train_name,
                     task_name=self.task.name,
                     metrics=metrics,
                     cached=cached,
@@ -394,13 +351,9 @@ class AudioBenchmark:
 
         return results
 
-    def clear_cache(
-        self, model_name: str | None = None, dataset_name: str | None = None
-    ) -> None:
-        """Clear cached representations.
 
-        Args:
-            model_name: Optional model name to filter which cache entries to delete.
-            dataset_name: Optional dataset name to filter which cache entries to delete.
-        """
-        self.cache.clear(model_name=model_name, dataset_name=dataset_name)
+def _metadata_for_representation(
+    metadata: list[dict[str, Any]], rep_idx: int
+) -> list[dict[str, Any]]:
+    """Copy metadata and set ``rep_length`` to the valid frame count of one representation."""
+    return [{**meta, "rep_length": meta["rep_lengths"][rep_idx]} for meta in metadata]

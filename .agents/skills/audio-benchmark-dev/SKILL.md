@@ -5,7 +5,7 @@ description: Guidelines and design principles for developing and generating code
 
 # Audio Benchmark Development Guide
 
-This skill guides code generation and refactoring in this repository. The project is a modular benchmark suite for downstream audio tasks using both classification and regression models (such as Linear, k-NN, MLP, and Transformer downstream heads).
+This skill guides code generation and refactoring in this repository. The project is a modular benchmark suite for downstream audio tasks using both classification and regression models (such as Ridge, Logistic, k-NN, MLP, and Transformer downstream heads).
 
 Adhere strictly to the following principles:
 
@@ -49,8 +49,8 @@ def evaluate_task(task, model="mlp", **kwargs): ...
 - **Uniform protocol**: All downstream models must adhere strictly to common base classes:
   - Classifiers inherit from `BaseClassifier` (`fit(X, y)`, `predict(X)`, `predict_proba(X)`).
   - Regressors inherit from `BaseRegressor` (`fit(X, y)`, `predict(X)`).
-- **Interchangeability**: Benchmark tasks (global classification, frame classification, regression) must treat downstream models as interchangeable components. A user should be able to swap `LinearBenchmarkClassifier` for `MLPBenchmarkClassifier` or `KNNBenchmarkClassifier` with zero changes to task logic.
-- **Decoupled features**: Models accept feature matrices/tensors (2D `(N, C)` or 3D `(N, T, C)`) and produce standard numpy outputs. Feature extraction and downstream prediction must remain decoupled.
+- **Interchangeability**: Benchmark tasks (global classification, frame classification, regression) must treat downstream models as interchangeable components. A user should be able to swap `LogisticBenchmarkClassifier` for `MLPBenchmarkClassifier` or `KNNBenchmarkClassifier` with zero changes to task logic.
+- **Decoupled features**: Models accept feature matrices/tensors (2D `(N, C)` or 3D `(N, T, C)`) and return `torch.Tensor` outputs. Feature extraction and downstream prediction must remain decoupled.
 
 ---
 

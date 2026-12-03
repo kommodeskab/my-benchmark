@@ -1,326 +1,189 @@
-# Audio Representation Benchmark Suite
+# audio-benchmark
 
-A lightweight, modular Python toolkit for benchmarking audio representation learning models on downstream audio tasks.
+Evaluate frozen audio representations on downstream tasks with lightweight probes.
 
----
-
-## Installation (Editable Mode)
-
-To use this benchmark suite in your own project or environment, install it in editable mode (`-e`):
+## Install
 
 ```bash
-# Using pip:
-pip install -e /path/to/my-benchmark
-
-# Or using uv:
-uv add --editable /path/to/my-benchmark
-# or
-uv pip install -e /path/to/my-benchmark
+pip install git+https://github.com/kommodeskab/my-benchmark.git
 ```
 
-Once installed, you can import `audio_benchmark` directly in any Python script:
+For development: clone the repo, then `uv sync`. Requires Python ≥ 3.11.
 
-```python
-import audio_benchmark
-```
+## Your model
 
----
+Any `torch.nn.Module` that maps mono audio `(B, 1, T)` to a **list** of representations, each
+of shape `(B, C_i, T_i)` (channels first). Every representation in the list is evaluated
+separately, e.g. one per layer.
 
-## What is Audio Benchmark?
-
-- **Multiple Downstream Tasks**: Evaluate representations on global classification/regression, frame-level classification/regression, and sequence modeling.
-- **Fast Downstream Probes**: Choose between Linear/Ridge, KNN, MLP, and non-causal Transformer models.
-- **Automatic Memory-Mapped Caching**: Audio representations are streamed directly to disk into memory-mapped NumPy/PyTorch arrays, scaling to massive datasets with constant, low RAM usage.
-- **Training Time Tracking**: Measures the exact training duration (`training_time`) for each downstream task.
-- **100% Python API**: Call and configure tasks directly in Python code.
-
----
-
-## Dataset & Model Requirements
-
-### 1. Representation Model
-Any `torch.nn.Module` that accepts raw audio of shape `(B, 1, T)` and returns representations of shape `(B, T', C')`:
-- `B`: Batch size
-- `T'`: Downsampled representation sequence length
-- `C'`: Representation feature dimension
-
-### 2. Audio Dataset
-Your PyTorch `Dataset.__getitem__` must return a dictionary with three keys:
-```python
-{
-    "waveform": audio_tensor,  # torch.Tensor of shape (1, T)
-    "sample_rate": sample_rate,  # int (e.g. 16000)
-    "metadata": metadata_dict,  # standard Python dict with ground truth targets
-}
-```
-- `"waveform"`: A 2D mono `(1, T)` `torch.Tensor` containing raw audio samples.
-- `"sample_rate"`: Sampling rate as a positive integer (e.g. `16000`).
-- `"metadata"`: A standard Python `dict` containing the ground truth targets for the task.
-
-If your raw dataset has a different format, wrap it:
 ```python
 import torch
+from torch import nn
+
+
+class MyEncoder(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv1d(1, 64, kernel_size=400, stride=160)
+        self.conv2 = nn.Conv1d(64, 128, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        h1 = torch.relu(self.conv1(x))
+        h2 = torch.relu(self.conv2(h1))
+        return [h1, h2]
+```
+
+## Run a predefined benchmark
+
+```python
+from audio_benchmark import VCTKGenderClassificationBenchmark
+
+benchmark = VCTKGenderClassificationBenchmark()
+results = benchmark.run(model=MyEncoder(), model_name="my_encoder_v1")
+
+for r in results:  # one result per representation
+    print(r.representation_index, r.value, r.normalized_value)
+```
+
+Datasets are downloaded on first use (Hugging Face cache; Speech Commands goes to `./data`).
+
+| Benchmark | Data (train / test) | Audio | Target | Head | `value` |
+|---|---|---|---|---|---|
+| `SpeechCommandsClassificationBenchmark` | Speech Commands (train / val) | 1 s | 35 words | Ridge | accuracy |
+| `CREMADClassificationBenchmark` | CREMA-D (random 80/20) | 3 s | 6 emotions | Ridge | accuracy |
+| `VCTKGenderClassificationBenchmark` | VCTK (train / validation) | 3 s | gender | Ridge | accuracy |
+| `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train / test) | 3 s | speech duration | Transformer | R² |
+| `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train / test) | full | phoneme sequence | Transformer decoder | token error rate |
+| `TIMITTextSequenceModelingBenchmark` | TIMIT (train / test) | full | word sequence | Transformer decoder | token error rate |
+| `PTDBPitchClassificationBenchmark` | PTDB-TUG (random 80/20) | full | pitch bin per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
+| `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (random 80/20) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
+
+All audio is resampled to 16 kHz and normalized. Every benchmark takes `max_size` (cap on
+samples per split), `seed` (subset seed), `data_dir`, `cache_dir` and `enable_cache`.
+
+**Reproducibility:** the three TIMIT heads are trained with torch's global RNG. Call
+`torch.manual_seed(...)` before `run` to get repeatable numbers.
+
+## Build a custom benchmark
+
+### 1. Dataset
+
+`__getitem__` must return exactly this format. Inputs are validated, never converted.
+
+```python
 from torch.utils.data import Dataset
 
 
-class MyAudioDatasetWrapper(Dataset):
-    def __init__(self, raw_data):
-        self.raw_data = raw_data
+class MyDataset(Dataset):
+    def __init__(self, items: list[tuple[torch.Tensor, int, str]]) -> None:
+        self.items = items  # (waveform of shape (T,), sample_rate, label)
 
-    def __len__(self):
-        return len(self.raw_data)
+    def __len__(self) -> int:
+        return len(self.items)
 
-    def __getitem__(self, idx):
-        item = self.raw_data[idx]
+    def __getitem__(self, idx: int) -> dict:
+        audio, sample_rate, label = self.items[idx]
         return {
-            "waveform": torch.as_tensor(item["audio"], dtype=torch.float32).unsqueeze(
-                0
-            ),
-            "sample_rate": item.get("sample_rate", 16000),
-            "metadata": {
-                "label": item["class_id"],  # For global classification
-                "target": item["pitch_val"],  # For global regression
-                "frame_labels": item[
-                    "frame_ids"
-                ],  # For frame classification (length T)
-                "frame_targets": item["frame_vals"],  # For frame regression (length T)
-                "tokens": item["phonemes"],  # For sequence modeling (list of tokens)
-            },
+            "waveform": audio.unsqueeze(0),  # torch.Tensor of shape (1, T)
+            "sample_rate": sample_rate,  # int
+            "metadata": {"label": label},  # targets for the task
         }
 ```
 
-### Standardizing with `BaseDataset`
-
-Use `BaseDataset` to automatically resample audio to a unified `sample_rate`, normalize waveforms to zero mean and unit variance, and pad/crop waveforms and frame-level metadata to a fixed `length` in samples:
+Optionally wrap it in `BaseDataset` to resample, normalize, and crop/pad to a fixed length:
 
 ```python
 from audio_benchmark import BaseDataset
 
-# Standardize to 16kHz, normalized, and fixed 1-second clips (16,000 samples)
-standardized_dataset = BaseDataset(
-    dataset=my_raw_dataset,
-    dataset_name="my_dataset",
-    sample_rate=16000,
-    length=16000,
-    normalize=True,
+train = BaseDataset(
+    MyDataset(train_items), dataset_name="my_train", sample_rate=16000, length=16000
+)
+test = BaseDataset(
+    MyDataset(test_items), dataset_name="my_test", sample_rate=16000, length=16000
 )
 ```
-- Audio waveforms are resampled, normalized (mean 0 and std 1), and padded/cropped to `(1, length)`.
-- Frame metadata (`frame_targets` and `frame_labels`) is resampled, padded, and cropped to match.
-- Non-frame metadata (`label`, `target`, and `tokens`) is safely preserved without cropping.
 
----
+### 2. Task
 
-## Available Benchmark Tasks
+| Task | Metadata key (default) | Target | Head | `value` |
+|---|---|---|---|---|
+| `GlobalClassificationTask(classifier, label_key="label", pooling="mean")` | `label` | class label | `BaseClassifier` | accuracy |
+| `GlobalRegressionTask(regressor, target_key="target", pooling="mean")` | `target` | float | `BaseRegressor` | R² |
+| `FrameClassificationTask(classifier, label_key="frame_labels", ignore_label=None)` | `frame_labels` | list / 1D tensor of labels | `BaseClassifier` | accuracy |
+| `FrameRegressionTask(regressor, target_key="frame_targets")` | `frame_targets` | list / 1D tensor of floats | `BaseRegressor` | R² |
+| `SequenceModelingTask(probe, target_key="tokens")` | `tokens` | list of str or int | `BaseSequenceProbe` | token error rate |
 
-### 1. `GlobalClassificationTask`
-Classifies a single categorical label for the entire audio clip.
+Frame tasks interpolate each clip's features to its number of frame labels, so labels can
+be at any frame rate (e.g. 100 Hz). Don't use one label per audio sample.
 
-- **Metadata Key**: `'label'` (or custom via `label_key`).
-- **How it works**:
-  - For models operating on pooled representations (such as `LinearBenchmarkClassifier`, `KNNBenchmarkClassifier`, `MLPBenchmarkClassifier`): sequence representations `(B, T', C')` are pooled over time to `(B, C')`.
-  - For models accepting sequences directly (such as `TransformerBenchmarkClassifier`): **no pooling** is applied; a non-causal Transformer encoder attends across all temporal frames directly.
-- **Parameters**:
-  - `classifier` (`BaseClassifier`, required): An explicit instantiated classifier model (e.g., `LinearBenchmarkClassifier()`, `KNNBenchmarkClassifier()`, `MLPBenchmarkClassifier()`, or `TransformerBenchmarkClassifier()`). Passing `None` is not allowed.
-  - `label_key` (`str`, default `"label"`): Key in sample metadata containing the ground truth label.
-  - `pooling` (`str`, default `"mean"`): Temporal pooling method for classifiers that do not accept 3D sequence tensors (`"mean"`, `"max"`, `"first"`, `"last"`). Bypassed when using sequence models like `TransformerBenchmarkClassifier`.
-  - `metric` (`str`, default `"accuracy"`): Main metric for the task (`"accuracy"`, `"macro_f1"`, `"micro_f1"`), also populated in `result.metrics["value"]`.
+Pooling (`mean`, `max`, `first`, `last`) is skipped for Transformer heads, which receive the
+full sequence.
+
+Built-in heads:
+- Classifiers: `RidgeBenchmarkClassifier`, `LogisticBenchmarkClassifier`, `KNNBenchmarkClassifier`, `MLPBenchmarkClassifier`, `TransformerBenchmarkClassifier`
+- Regressors: `RidgeBenchmarkRegressor`, `KNNBenchmarkRegressor`, `MLPBenchmarkRegressor`, `TransformerBenchmarkRegressor`
+- Sequence probes: `CTCSequenceProbe`, `TransformerDecoderProbe`
+
+### 3. Head (optional)
+
+Subclass `BaseClassifier` and implement `fit`, `predict` and `predict_proba` (or subclass
+`BaseRegressor` and implement `fit` and `predict`). `X` has shape `(N, C)` after pooling.
 
 ```python
-from audio_benchmark import (
-    GlobalClassificationTask,
-    KNNBenchmarkClassifier,
-    LinearBenchmarkClassifier,
-    TransformerBenchmarkClassifier,
-)
+from audio_benchmark import BaseClassifier
 
-# Linear classifier (Logistic Regression) with mean pooling
-task_linear = GlobalClassificationTask(
-    classifier=LinearBenchmarkClassifier(model_type="logistic", C=1.0),
-    pooling="mean",
-)
 
-# KNN with mean pooling
-task_knn = GlobalClassificationTask(
-    classifier=KNNBenchmarkClassifier(n_neighbors=5),
-    pooling="mean",
-)
+class NearestCentroidClassifier(BaseClassifier):
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "NearestCentroidClassifier":
+        self.classes = torch.unique(y)
+        self.centroids = torch.stack([X[y == c].float().mean(0) for c in self.classes])
+        return self
 
-# Non-causal Transformer (no pooling, attends across all features)
-task_tf = GlobalClassificationTask(classifier=TransformerBenchmarkClassifier(epochs=20))
+    def predict(self, X: torch.Tensor) -> torch.Tensor:
+        return self.classes[torch.cdist(X.float(), self.centroids).argmin(1)]
+
+    def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
+        return torch.softmax(-torch.cdist(X.float(), self.centroids), dim=1)
 ```
 
----
-
-### 2. `RegressionTask`
-Predicts a continuous target value for the entire audio clip.
-
-- **Metadata Key**: `'target'` (or custom via `target_key`).
-- **How it works**:
-  - For models operating on pooled representations (such as `LinearBenchmarkRegressor`, `KNNBenchmarkRegressor`, `MLPBenchmarkRegressor`): sequence representations `(B, T', C')` are pooled over time to `(B, C')`.
-  - For models accepting sequences directly (such as `TransformerBenchmarkRegressor`): **no pooling** is applied; a non-causal Transformer attends across all temporal frames directly.
-- **Parameters**:
-  - `regressor` (`BaseRegressor`, required): An explicit instantiated regressor model (e.g., `LinearBenchmarkRegressor()`, `KNNBenchmarkRegressor()`, `MLPBenchmarkRegressor()`, or `TransformerBenchmarkRegressor()`). Passing `None` is not allowed.
-  - `target_key` (`str`, default `"target"`): Key in sample metadata containing the numeric target.
-  - `pooling` (`str`, default `"mean"`): Temporal pooling method for linear/KNN/MLP. Bypassed for sequence models like `TransformerBenchmarkRegressor`.
-  - `metric` (`str`, default `"r2"`): Main metric for the task (`"r2"`, `"mse"`, `"rmse"`, `"mae"`, `"pearson_r"`), also populated in `result.metrics["value"]`.
+### 4. Run
 
 ```python
-from audio_benchmark import (
-    LinearBenchmarkRegressor,
-    RegressionTask,
-    TransformerBenchmarkRegressor,
-)
+from audio_benchmark import AudioBenchmark, GlobalClassificationTask
 
-task_linear = RegressionTask(regressor=LinearBenchmarkRegressor(alpha=1.0))
-task_tf = RegressionTask(regressor=TransformerBenchmarkRegressor(epochs=20))
+benchmark = AudioBenchmark(
+    train_dataset=train,
+    test_dataset=test,
+    task=GlobalClassificationTask(classifier=NearestCentroidClassifier()),
+    train_name="my_train",
+    test_name="my_test",
+)
+results = benchmark.run(model=MyEncoder(), model_name="my_encoder_v1")
+print(benchmark.task.examine_data(train, test))  # dataset stats and a trivial baseline
 ```
 
----
+## Results
 
-### 3. `FrameClassificationTask`
-Classifies a label for each frame across time.
+`run()` returns one `BenchmarkResult` per representation:
+- `value`: the task's main metric
+- `normalized_value`: the main metric mapped to [0, 1], higher is better
+- `metrics`: all metrics, including `training_time`
+- `print_summary()`: prints everything
 
-- **Metadata Key**: `'frame_labels'` (or custom via `label_key`). Must be a sequence of length $T$ matching the raw audio length.
-- **How it works**: When the representation model downsamples audio from $T$ to $T'$, this task downsamples the ground truth labels to $T'$ by taking the most common label (mode) in each window.
-- **Parameters**:
-  - `classifier` (`BaseClassifier`, required): An explicit instantiated classifier model (e.g., `LinearBenchmarkClassifier()`, `KNNBenchmarkClassifier()`, or `MLPBenchmarkClassifier()`). Passing `None` is not allowed.
-  - `label_key` (`str`, default `"frame_labels"`): Metadata key with the per-frame label sequence.
-  - `metric` (`str`, default `"accuracy"`): Main metric for the task (`"accuracy"`, `"macro_f1"`, `"micro_f1"`), also populated in `result.metrics["value"]`.
+## Caching
 
-```python
-from audio_benchmark import FrameClassificationTask, KNNBenchmarkClassifier
+Representations are cached in `cache_dir` (default `.benchmark_cache`), keyed by
+`model_name`, split name and storage dtype. Predefined benchmarks add `max_size` and `seed`
+to the split name when `max_size` is set. If you change the model's weights, use a new
+`model_name` or pass `force_recompute=True`. Representations are stored as float16 by
+default (`run(dtype="float32")` to change). Disable caching with `enable_cache=False`.
 
-task_frame_clf = FrameClassificationTask(classifier=KNNBenchmarkClassifier())
-```
+See `examples/quickstart.py` for every task type on synthetic data.
 
----
-
-### 4. `FrameRegressionTask`
-Predicts a continuous target for each frame across time.
-
-- **Metadata Key**: `'frame_targets'` (or custom via `target_key`). Must be a sequence of length $T$ matching raw audio length.
-- **How it works**: Downsamples the continuous targets from $T$ to $T'$ by computing the mean value in each downsampled region.
-- **Parameters**:
-  - `regressor` (`BaseRegressor`, required): An explicit instantiated regressor model (e.g., `LinearBenchmarkRegressor()`, `KNNBenchmarkRegressor()`, or `MLPBenchmarkRegressor()`). Passing `None` is not allowed.
-  - `target_key` (`str`, default `"frame_targets"`): Metadata key with the per-frame numeric sequence.
-  - `metric` (`str`, default `"r2"`): Main metric for the task (`"r2"`, `"mse"`, `"rmse"`, `"mae"`, `"pearson_r"`), also populated in `result.metrics["value"]`.
-
-```python
-from audio_benchmark import FrameRegressionTask, LinearBenchmarkRegressor
-
-task_frame_reg = FrameRegressionTask(regressor=LinearBenchmarkRegressor())
-```
-
----
-
-### 5. `SequenceModelingTask`
-Models variable-length discrete token sequences (e.g., words, phonemes, character IDs).
-
-- **Metadata Key**: `'tokens'` (or custom via `target_key`). A list of strings (e.g. `["ph_0", "ph_1"]`) or integers. A vocabulary is automatically built if strings are provided.
-- **Probe Architecture**:
-  - `CTCSequenceProbe`: A linear projection probe trained with Connectionist Temporal Classification loss and greedy best-path collapse decoding.
-  - `TransformerDecoderProbe`: An autoregressive Transformer decoder with cross-attention over the audio representations and causal decoding.
-- **Metrics**: Token Error Rate (PER/CER via Levenshtein edit distance) and Exact Sequence Match Accuracy.
-- **Parameters**:
-  - `probe` (`BaseSequenceProbe`, required): An explicit probe instance (`CTCSequenceProbe(...)` or `TransformerDecoderProbe(...)`). Passing `None` or string names is not allowed.
-  - `target_key` (`str`, default `"tokens"`): Metadata key containing the token sequence.
-  - `metric` (`str`, default `"token_error_rate"`): Main metric for the task (`"token_error_rate"`, `"sequence_accuracy"`), also populated in `result.metrics["value"]`.
-
-```python
-from audio_benchmark import (
-    CTCSequenceProbe,
-    SequenceModelingTask,
-    TransformerDecoderProbe,
-)
-
-# CTC linear projection probe
-task_ctc = SequenceModelingTask(probe=CTCSequenceProbe(epochs=20))
-
-# Autoregressive Transformer decoder probe
-task_tf = SequenceModelingTask(
-    probe=TransformerDecoderProbe(epochs=20, d_model=64, nhead=4)
-)
-```
-
----
-
-## Quickstart Example
-
-Here is a complete, minimal example using dummy models and datasets included with the package:
-
-```python
-from audio_benchmark import (
-    AudioBenchmark,
-    DummyAudioDataset,
-    DummyAudioModel,
-    GlobalClassificationTask,
-    KNNBenchmarkClassifier,
-    LinearBenchmarkRegressor,
-    RegressionTask,
-    SequenceModelingTask,
-    TransformerDecoderProbe,
-)
-
-# 1. Provide your model and datasets
-model = DummyAudioModel(representation_dim=64)
-train_dataset = DummyAudioDataset(
-    num_samples=40, audio_length=16000, num_classes=4, name="speech_train"
-)
-test_dataset = DummyAudioDataset(
-    num_samples=16, audio_length=16000, num_classes=4, name="speech_test"
-)
-
-# 2. Initialize benchmarks with datasets, task, and cache settings
-bench_clf = AudioBenchmark(
-    dataset=train_dataset,
-    testset=test_dataset,
-    task=GlobalClassificationTask(classifier=KNNBenchmarkClassifier()),
-    dataset_name="speech",
-    cache_dir=".benchmark_cache",
-    enable_cache=True,
-)
-res_clf = bench_clf.run(model=model, model_name="my_model_v1")
-
-# Reuses cached representations automatically across tasks!
-bench_reg = AudioBenchmark(
-    dataset=train_dataset,
-    testset=test_dataset,
-    task=RegressionTask(regressor=LinearBenchmarkRegressor()),
-    dataset_name="speech",
-    cache_dir=".benchmark_cache",
-    enable_cache=True,
-)
-res_reg = bench_reg.run(model=model, model_name="my_model_v1")
-
-bench_seq = AudioBenchmark(
-    dataset=train_dataset,
-    testset=test_dataset,
-    task=SequenceModelingTask(probe=TransformerDecoderProbe(epochs=10)),
-    dataset_name="speech",
-    cache_dir=".benchmark_cache",
-    enable_cache=True,
-)
-res_seq = bench_seq.run(model=model, model_name="my_model_v1")
-
-# 4. Print summaries or inspect metrics
-for res in [res_clf, res_reg, res_seq]:
-    res.print_summary()
-
-# Every BenchmarkResult guarantees a "value" key containing the main task metric:
-for res in [res_clf, res_reg, res_seq]:
-    print(f"{res.task_name:22s} -> Main Result (value): {res.metrics['value']}")
-
-# The metric is also accessible under its specific name:
-print(f"Classification accuracy: {res_clf.metrics['accuracy'] * 100:.1f}%")
-print(f"Downstream probe training time: {res_clf.metrics['training_time']:.4f}s")
-```
----
-
-## Running Tests
-
-To verify the test suite:
+## Development
 
 ```bash
-uv run pytest -v
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format .
 ```

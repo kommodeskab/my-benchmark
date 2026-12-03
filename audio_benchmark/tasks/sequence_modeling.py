@@ -1,6 +1,4 @@
-"""Variable-length sequence modeling task with pluggable sequence probes."""
-
-from __future__ import annotations
+"""Token sequence prediction task (e.g. phoneme or word recognition)."""
 
 import time
 from typing import Any
@@ -11,22 +9,21 @@ from torch.utils.data import Dataset
 
 from audio_benchmark.dataset import parse_dataset_item, validate_dataset
 from audio_benchmark.exceptions import InvalidDatasetError, TaskError
-from audio_benchmark.tasks.base import BaseTask
+from audio_benchmark.tasks.base import BaseTask, normalize_metric
 from audio_benchmark.tasks.sequence_models import BaseSequenceProbe
 from audio_benchmark.tasks.sequence_utils import Vocabulary, compute_token_error_rate
 
 
 class SequenceModelingTask(BaseTask):
-    """Task for modeling variable-length target token sequences (e.g. phonemes or words).
+    """Predict a variable-length token sequence (e.g. phonemes or words) per audio clip.
 
-    Accepts any downstream probe implementing `BaseSequenceProbe` (such as `CTCSequenceProbe`
-    or `TransformerDecoderProbe`).
-
-    Args:
-        probe: Explicit instantiated probe model.
-        name: Identifier for the task.
-        target_key: Key in sample metadata containing the target token sequence.
+    A sequence probe (e.g. `CTCSequenceProbe` or `TransformerDecoderProbe`) is trained
+    on the full, unpooled representation sequences.
     """
+
+    metric = "token_error_rate"
+    m_min = 1.0
+    m_max = 0.0
 
     def __init__(
         self,
@@ -37,9 +34,9 @@ class SequenceModelingTask(BaseTask):
         """Initialize the SequenceModelingTask.
 
         Args:
-            probe: Explicit instantiated BaseSequenceProbe instance.
-            name: Identifier for the task.
-            target_key: Key in sample metadata containing the target token sequence.
+            probe: Downstream sequence probe.
+            name: Identifier of the task.
+            target_key: Metadata key holding the list of target tokens.
 
         Raises:
             TypeError: If probe is not an instance of BaseSequenceProbe.
@@ -51,15 +48,15 @@ class SequenceModelingTask(BaseTask):
             )
         self.probe = probe
         self.target_key = target_key
-        self.metric = "token_error_rate"
-        self.m_min = 1.0
-        self.m_max = 0.0
 
     def validate_dataset(self, dataset: Dataset) -> None:
-        """Verify that dataset metadata contains non-empty target sequences.
+        """Check that dataset items contain a non-empty list of target tokens.
 
         Args:
-            dataset: PyTorch dataset to validate.
+            dataset: Dataset to validate.
+
+        Raises:
+            InvalidDatasetError: If items are malformed or the tokens are missing or invalid.
         """
         validate_dataset(dataset, required_metadata_keys=[self.target_key])
 
@@ -76,11 +73,9 @@ class SequenceModelingTask(BaseTask):
             )
 
     def _extract_sequences(
-        self,
-        metadata: list[dict[str, Any]],
-        prefix: str = "Sample",
+        self, metadata: list[dict[str, Any]], prefix: str
     ) -> list[list[Any]]:
-        """Extract and validate token sequence lists from metadata."""
+        """Return the token sequences of a split."""
         sequences: list[list[Any]] = []
         for idx, meta in enumerate(metadata):
             if self.target_key not in meta:
@@ -97,14 +92,14 @@ class SequenceModelingTask(BaseTask):
 
     def _prepare_split(
         self,
-        representations: Any,
+        representations: torch.Tensor,
         metadata: list[dict[str, Any]],
         split_name: str,
     ) -> tuple[list[torch.Tensor], list[list[Any]]]:
-        """Extract zero-copy unpadded per-clip representation views and token sequences."""
+        """Return unpadded per-clip representation views and token sequences."""
         self._validate_split_lengths(representations, metadata, split_name)
         prefix = f"{split_name.capitalize()} sample"
-        targets = self._extract_sequences(metadata, prefix=prefix)
+        targets = self._extract_sequences(metadata, prefix)
         # Keep zero-copy views into memory-mapped tensors; probes cast per mini-batch to float32.
         reps = [
             representations[i][: int(meta["rep_length"])]
@@ -121,16 +116,22 @@ class SequenceModelingTask(BaseTask):
         test_representations: torch.Tensor,
         test_metadata: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Train probe on train representations and evaluate on test representations.
+        """Train the probe on train sequences and score it on the test split.
+
+        The vocabulary is built from the train and test token sequences.
 
         Args:
             train_representations: Tensor of shape (N_train, T', C').
-            train_metadata: List of metadata dicts for train samples.
+            train_metadata: Metadata dict for each train clip.
             test_representations: Tensor of shape (N_test, T', C').
-            test_metadata: List of metadata dicts for test samples.
+            test_metadata: Metadata dict for each test clip.
 
         Returns:
-            dict[str, Any]: Evaluation metrics dictionary.
+            dict[str, Any]: Token error rate, sequence accuracy and related metrics.
+
+        Raises:
+            TaskError: If inputs are inconsistent or the vocabulary is empty.
+            InvalidDatasetError: If token sequences are missing or not lists.
         """
         train_reps, raw_train_targets = self._prepare_split(
             train_representations, train_metadata, "train"
@@ -154,15 +155,14 @@ class SequenceModelingTask(BaseTask):
         pred_tokens = [vocab.decode(ids) for ids in pred_id_sequences]
 
         ter, seq_acc = compute_token_error_rate(raw_test_targets, pred_tokens)
-        value = float(ter)
 
         return {
             "task": self.name,
             "probe": type(self.probe).__name__,
             "token_error_rate": ter,
             "sequence_accuracy": seq_acc,
-            "value": value,
-            "normalized_value": self.normalize_metric(value, self.m_min, self.m_max),
+            "value": ter,
+            "normalized_value": normalize_metric(ter, self.m_min, self.m_max),
             "main_metric": self.metric,
             "training_time": training_time,
         }
@@ -172,19 +172,23 @@ class SequenceModelingTask(BaseTask):
         dataset: Dataset,
         testset: Dataset | None = None,
     ) -> dict[str, Any]:
-        """Examine the dataset in the context of sequence modeling.
+        """Summarize vocabulary and sequence lengths, with an empty-prediction baseline.
 
         Args:
-            dataset: Audio dataset to examine for training.
-            testset: Optional audio dataset to examine for testing.
+            dataset: Training dataset.
+            testset: Optional test dataset. If None, the baseline is scored on the
+                training dataset.
 
         Returns:
-            dict[str, Any]: Dictionary containing dataset metadata and baseline metrics.
+            dict[str, Any]: Dataset statistics and baseline metrics.
+
+        Raises:
+            TaskError: If the vocabulary is empty.
         """
         train_metadata, test_metadata = self._load_examine_metadata(dataset, testset)
-        raw_train_targets = self._extract_sequences(train_metadata)
+        raw_train_targets = self._extract_sequences(train_metadata, "Train sample")
         raw_test_targets = (
-            self._extract_sequences(test_metadata, prefix="Test sample")
+            self._extract_sequences(test_metadata, "Test sample")
             if testset is not None
             else raw_train_targets
         )
@@ -219,7 +223,7 @@ class SequenceModelingTask(BaseTask):
             "baseline_strategy": "empty_sequence",
             "baseline_metric": self.metric,
             "baseline_value": baseline_ter,
-            "baseline_normalized_value": self.normalize_metric(
+            "baseline_normalized_value": normalize_metric(
                 baseline_ter, self.m_min, self.m_max
             ),
             "baseline_token_error_rate": baseline_ter,

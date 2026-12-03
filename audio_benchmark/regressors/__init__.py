@@ -1,15 +1,15 @@
 from audio_benchmark.regressors.models import (
     BaseRegressor,
     KNNBenchmarkRegressor,
-    LinearBenchmarkRegressor,
     MLPBenchmarkRegressor,
+    RidgeBenchmarkRegressor,
     TransformerBenchmarkRegressor,
 )
 
 __all__ = [
     "BaseRegressor",
     "KNNBenchmarkRegressor",
-    "LinearBenchmarkRegressor",
     "MLPBenchmarkRegressor",
+    "RidgeBenchmarkRegressor",
     "TransformerBenchmarkRegressor",
 ]

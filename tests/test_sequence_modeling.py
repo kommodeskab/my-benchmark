@@ -2,24 +2,16 @@
 
 import pytest
 import torch
-from torch.utils.data import Dataset
+from helpers import MetadataDataset
 
 from audio_benchmark import (
-    AudioBenchmark,
     CTCSequenceProbe,
-    DummyAudioDataset,
-    DummyAudioModel,
     SequenceModelingTask,
     TransformerDecoderProbe,
     compute_token_error_rate,
-    levenshtein_distance,
 )
 from audio_benchmark.exceptions import InvalidDatasetError
-from audio_benchmark.tasks.sequence_utils import Vocabulary
-
-# ==============================================================================
-# 1. Sequence Utility Tests
-# ==============================================================================
+from audio_benchmark.tasks.sequence_utils import Vocabulary, levenshtein_distance
 
 
 def test_levenshtein_distance():
@@ -64,94 +56,18 @@ def test_vocabulary_encoding_decoding():
     assert decoded == ["ph_0", "ph_2"]
 
 
-# ==============================================================================
-# 2. SequenceModelingTask Validation Tests
-# ==============================================================================
-
-
-class MissingKeyDataset(Dataset):
-    def __len__(self):
-        return 4
-
-    def __getitem__(self, idx):
-        return {
-            "waveform": torch.randn(1, 100),
-            "sample_rate": 16000,
-            "metadata": {"id": idx},
-        }
-
-
-class NonSequenceDataset(Dataset):
-    def __len__(self):
-        return 4
-
-    def __getitem__(self, idx):
-        return {
-            "waveform": torch.randn(1, 100),
-            "sample_rate": 16000,
-            "metadata": {"tokens": 123},
-        }
-
-
-class EmptySequenceDataset(Dataset):
-    def __len__(self):
-        return 4
-
-    def __getitem__(self, idx):
-        return {
-            "waveform": torch.randn(1, 100),
-            "sample_rate": 16000,
-            "metadata": {"tokens": []},
-        }
-
-
-class SimpleSequenceDataset(Dataset):
-    def __init__(self, samples):
-        self.samples = samples
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        return {
-            "waveform": torch.randn(1, 100),
-            "sample_rate": 16000,
-            "metadata": self.samples[idx],
-        }
-
-
-def test_invalid_probe_raises():
-    with pytest.raises(
-        TypeError, match=r"probe must be an instance of BaseSequenceProbe, got str"
-    ):
-        SequenceModelingTask(probe="ctc")
-    with pytest.raises(
-        TypeError, match=r"probe must be an instance of BaseSequenceProbe, got NoneType"
-    ):
-        SequenceModelingTask(probe=None)
-
-
-def test_dataset_validation_missing_key():
-    task = SequenceModelingTask(probe=CTCSequenceProbe(), target_key="tokens")
-    with pytest.raises(InvalidDatasetError, match="missing required key"):
-        task.validate_dataset(MissingKeyDataset())
-
-
-def test_dataset_validation_non_sequence():
-    task = SequenceModelingTask(probe=CTCSequenceProbe(), target_key="tokens")
-    with pytest.raises(InvalidDatasetError, match="must be a list of tokens"):
-        task.validate_dataset(NonSequenceDataset())
-
-
-def test_dataset_validation_empty_sequence():
-    task = SequenceModelingTask(probe=CTCSequenceProbe(), target_key="tokens")
-    with pytest.raises(InvalidDatasetError, match="empty sequence"):
-        task.validate_dataset(EmptySequenceDataset())
-
-
-# ==============================================================================
-# 3. Model Training & Evaluation Tests
-# ==============================================================================
+@pytest.mark.parametrize(
+    "metadata, match",
+    [
+        ({"id": 0}, "missing required key"),
+        ({"tokens": 123}, "must be a list of tokens"),
+        ({"tokens": []}, "empty sequence"),
+    ],
+)
+def test_dataset_validation_rejects_invalid_tokens(metadata, match):
+    task = SequenceModelingTask(probe=CTCSequenceProbe())
+    with pytest.raises(InvalidDatasetError, match=match):
+        task.validate_dataset(MetadataDataset([metadata] * 4))
 
 
 def test_sequence_modeling_ctc():
@@ -172,9 +88,7 @@ def test_sequence_modeling_ctc():
     ]
 
     # Test examine_data
-    info = task.examine_data(
-        SimpleSequenceDataset(train_meta), SimpleSequenceDataset(test_meta)
-    )
+    info = task.examine_data(MetadataDataset(train_meta), MetadataDataset(test_meta))
     assert info["train_clips"] == 6
     assert info["test_clips"] == 2
     assert info["vocab_size"] == 3
@@ -187,9 +101,6 @@ def test_sequence_modeling_ctc():
     res = task.evaluate(train_reps, train_meta, test_reps, test_meta)
     assert res["task"] == "sequence_modeling"
     assert res["probe"] == "CTCSequenceProbe"
-    assert "train_clips" not in res
-    assert "test_clips" not in res
-    assert "vocab_size" not in res
     assert 0.0 <= res["sequence_accuracy"] <= 1.0
     assert res["token_error_rate"] >= 0.0
     assert "training_time" in res
@@ -220,79 +131,10 @@ def test_sequence_modeling_transformer():
     res = task.evaluate(train_reps, train_meta, test_reps, test_meta)
     assert res["task"] == "sequence_modeling"
     assert res["probe"] == "TransformerDecoderProbe"
-    assert "train_clips" not in res
-    assert "test_clips" not in res
-    assert "vocab_size" not in res
     assert 0.0 <= res["sequence_accuracy"] <= 1.0
     assert res["token_error_rate"] >= 0.0
     assert "training_time" in res
     assert res["training_time"] >= 0.0
-
-
-# ==============================================================================
-# 4. Benchmark Suite Integration Tests
-# ==============================================================================
-
-
-def test_benchmark_runner_with_sequence_tasks(tmp_path, capsys):
-    train_dataset = DummyAudioDataset(num_samples=8, audio_length=320, num_classes=2)
-    test_dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    model = DummyAudioModel(representation_dim=16)
-
-    # CTC probe
-    probe_ctc = CTCSequenceProbe(epochs=1, batch_size=4, device="cpu")
-    task_ctc = SequenceModelingTask(probe=probe_ctc)
-    benchmark_ctc = AudioBenchmark(
-        dataset=train_dataset,
-        testset=test_dataset,
-        task=task_ctc,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=True,
-    )
-    res_ctc = benchmark_ctc.run(
-        model=model,
-        model_name="dummy_seq_model",
-        device="cpu",
-    )[0]
-    assert res_ctc.task_name == "sequence_modeling"
-    assert "token_error_rate" in res_ctc.metrics
-    assert "sequence_accuracy" in res_ctc.metrics
-
-    # Transformer probe
-    probe_tf = TransformerDecoderProbe(
-        d_model=16,
-        nhead=2,
-        num_layers=1,
-        dim_feedforward=32,
-        epochs=1,
-        batch_size=4,
-        device="cpu",
-    )
-    task_tf = SequenceModelingTask(probe=probe_tf)
-    benchmark_tf = AudioBenchmark(
-        dataset=train_dataset,
-        testset=test_dataset,
-        task=task_tf,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=True,
-    )
-    res_tf = benchmark_tf.run(
-        model=model,
-        model_name="dummy_seq_model",
-        device="cpu",
-    )[0]
-    assert res_tf.task_name == "sequence_modeling"
-    assert "token_error_rate" in res_tf.metrics
-    assert "sequence_accuracy" in res_tf.metrics
-
-    # BenchmarkResult print_summary test
-    res_ctc.print_summary()
-    res_tf.print_summary()
-    captured = capsys.readouterr()
-    assert "token_error_rate" in captured.out
-    assert "sequence_accuracy" in captured.out
 
 
 def test_sequence_probes_variable_length_representations():

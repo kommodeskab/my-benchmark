@@ -7,10 +7,11 @@ from sklearn.preprocessing import StandardScaler
 from torch import nn
 from torch.utils.data import Dataset
 
+from audio_benchmark.classifiers import TransformerBenchmarkClassifier
 from audio_benchmark.extractor import extract_representations
+from audio_benchmark.regressors import TransformerBenchmarkRegressor
 from audio_benchmark.utils import (
     TorchMLP,
-    TorchTransformerEncoder,
     fit_feature_scaler,
     predict_torch_model,
     resolve_device,
@@ -40,13 +41,9 @@ class SimpleAudioModel(nn.Module):
 
 
 def test_resolve_device():
-    # 'auto' or None
     dev_auto = resolve_device("auto")
     expected = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     assert dev_auto == expected
-
-    dev_none = resolve_device(None)
-    assert dev_none == expected
 
     # Explicit string
     dev_cpu = resolve_device("cpu")
@@ -100,7 +97,9 @@ def test_chunked_feature_scaler_matches_sklearn_2d_and_3d():
     with pytest.raises(ValueError, match="chunk_bytes must be a positive integer"):
         fit_feature_scaler(x_3d, chunk_bytes=0)
     with pytest.raises(ValueError, match="aggregation must be"):
-        TorchTransformerEncoder(in_dim=6, out_dim=2, aggregation="sum")
+        TransformerBenchmarkClassifier(aggregation="sum")
+    with pytest.raises(ValueError, match="aggregation must be"):
+        TransformerBenchmarkRegressor(aggregation="sum")
 
 
 def test_predict_torch_model_batched_matches_full_with_scaler():

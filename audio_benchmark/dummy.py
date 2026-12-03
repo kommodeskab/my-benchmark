@@ -11,15 +11,16 @@ from torch.utils.data import Dataset
 class DummyAudioDataset(Dataset):
     """Synthetic audio dataset for testing and demonstration.
 
-    Generates synthetic sine waves with distinct frequencies per class,
-    simulating realistic audio inputs with ground truth labels in metadata.
+    Generates noisy sine waves with one frequency per class. Metadata holds a
+    clip ``label`` and ``target`` (the frequency), frame-level ``frame_labels``
+    and ``frame_targets`` at 100 frames per second of 16 kHz audio
+    (``audio_length // 160`` frames), and a ``tokens`` sequence.
 
     Args:
         num_samples: Number of synthetic audio samples to generate.
         audio_length: Number of raw waveform points per sample (length T).
         num_classes: Number of distinct classes / categories.
         sample_rate: Audio sampling rate in Hz.
-        name: Name identifier for the dataset.
         seed: Random seed for reproducible synthetic generation.
     """
 
@@ -29,19 +30,12 @@ class DummyAudioDataset(Dataset):
         audio_length: int = 16000,
         num_classes: int = 5,
         sample_rate: int = 16000,
-        name: str = "dummy_audio_dataset",
         seed: int = 42,
     ):
         super().__init__()
-        self.num_samples = num_samples
-        self.audio_length = audio_length
-        self.num_classes = num_classes
-        self.sample_rate = sample_rate
-        self.name = name
-
         rng = np.random.default_rng(seed)
-        self.labels = [int(i % num_classes) for i in range(num_samples)]
-        rng.shuffle(self.labels)
+        labels = [int(i % num_classes) for i in range(num_samples)]
+        rng.shuffle(labels)
 
         self.data: list[dict[str, Any]] = []
         t = np.linspace(
@@ -52,23 +46,23 @@ class DummyAudioDataset(Dataset):
             dtype=np.float32,
         )
 
-        for idx, label in enumerate(self.labels):
+        num_frames = audio_length // 160
+        frame_times = np.arange(num_frames, dtype=np.float64) * 160 / sample_rate
+
+        for idx, label in enumerate(labels):
             freq = 200.0 * (label + 1)
-            # Sine wave + small gaussian noise
             signal = np.sin(2 * np.pi * freq * t) + 0.1 * rng.standard_normal(
                 audio_length
             ).astype(np.float32)
-            audio_tensor = torch.from_numpy(signal).unsqueeze(0)  # Shape (1, T)
+            audio_tensor = torch.from_numpy(signal).unsqueeze(0)
 
-            half = audio_length // 2
-            frame_labels = [label] * half + [(label + 1) % num_classes] * (
-                audio_length - half
+            frame_labels = [label] * (num_frames // 2) + [(label + 1) % num_classes] * (
+                num_frames - num_frames // 2
             )
             frame_targets = (
-                float(freq) + 10.0 * np.sin(4 * np.pi * t).astype(np.float64)
+                float(freq) + 10.0 * np.sin(4 * np.pi * frame_times)
             ).tolist()
 
-            # Variable-length target token sequence (e.g. phonemes or words)
             seq_len = 2 + (idx % 3)
             tokens = [f"ph_{(label + k) % num_classes}" for k in range(seq_len)]
 
@@ -88,28 +82,39 @@ class DummyAudioDataset(Dataset):
             )
 
     def __len__(self) -> int:
-        return self.num_samples
+        """Return the number of samples.
+
+        Returns:
+            int: Number of samples.
+        """
+        return len(self.data)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
+        """Return the sample at index idx.
+
+        Args:
+            idx: Sample index.
+
+        Returns:
+            dict[str, Any]: Dict with 'waveform' (1, T), 'sample_rate' and 'metadata'.
+        """
         return self.data[idx]
 
 
 class DummyAudioModel(nn.Module):
     """Dummy representation learning model.
 
-    Maps 1D raw audio of shape (B, 1, T) to a list of sequence representations
-    of shape (B, C_i, T_i) with sequence length last using 1D convolutional layers.
+    Maps audio of shape (B, 1, T) to a list of two representations of shape (B, C_i, T_i)
+    using two strided 1D convolutions.
 
     Args:
-        in_channels: Number of input audio channels (default: 1 for mono).
-        representation_dim: Feature dimension C_1 of final output representation sequence.
+        representation_dim: Feature dimension of the second representation.
     """
 
-    def __init__(self, in_channels: int = 1, representation_dim: int = 64):
+    def __init__(self, representation_dim: int = 64):
         super().__init__()
-        self.representation_dim = representation_dim
         self.conv1 = nn.Sequential(
-            nn.Conv1d(in_channels, 32, kernel_size=16, stride=16, padding=4),
+            nn.Conv1d(1, 32, kernel_size=16, stride=16, padding=4),
             nn.ReLU(),
         )
         self.conv2 = nn.Sequential(

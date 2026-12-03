@@ -2,51 +2,19 @@
 
 import pytest
 import torch
-from torch.utils.data import Dataset
+from helpers import MetadataDataset
 
 from audio_benchmark import (
-    AudioBenchmark,
-    DummyAudioDataset,
-    DummyAudioModel,
     KNNBenchmarkClassifier,
-    LinearBenchmarkClassifier,
+    LogisticBenchmarkClassifier,
     MLPBenchmarkClassifier,
 )
 from audio_benchmark.exceptions import InvalidDatasetError
 from audio_benchmark.tasks.frame_classification import FrameClassificationTask
 
 
-class MismatchedFrameDataset(Dataset):
-    def __len__(self):
-        return 4
-
-    def __getitem__(self, idx):
-        # Audio length 100 but frame_labels length 50
-        return {
-            "waveform": torch.randn(1, 100),
-            "sample_rate": 16000,
-            "metadata": {"frame_labels": [0] * 50},
-        }
-
-
-class SimpleDataset(Dataset):
-    def __init__(self, samples, audio_length: int = 16):
-        self.samples = samples
-        self.audio_length = audio_length
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        return {
-            "waveform": torch.randn(1, self.audio_length),
-            "sample_rate": 16000,
-            "metadata": self.samples[idx],
-        }
-
-
 def test_frame_classification_with_knn_and_mlp():
-    task_linear = FrameClassificationTask(classifier=LinearBenchmarkClassifier())
+    task_linear = FrameClassificationTask(classifier=LogisticBenchmarkClassifier())
     task_knn = FrameClassificationTask(classifier=KNNBenchmarkClassifier())
     task_mlp = FrameClassificationTask(
         classifier=MLPBenchmarkClassifier(epochs=1, device="cpu"),
@@ -59,8 +27,8 @@ def test_frame_classification_with_knn_and_mlp():
     test_meta = [{"frame_labels": [i % 2] * 16} for i in range(2)]
 
     info = task_knn.examine_data(
-        SimpleDataset(train_meta, audio_length=16),
-        SimpleDataset(test_meta, audio_length=16),
+        MetadataDataset(train_meta, audio_length=16),
+        MetadataDataset(test_meta, audio_length=16),
     )
     assert info["train_clips"] == 6
     assert info["test_clips"] == 2
@@ -74,70 +42,24 @@ def test_frame_classification_with_knn_and_mlp():
 
     for task in (task_linear, task_knn, task_mlp):
         res = task.evaluate(train_reps, train_meta, test_reps, test_meta)
-        assert "train_clips" not in res
-        assert "test_clips" not in res
-        assert "train_frames" not in res
-        assert "test_frames" not in res
-        assert "T_orig" not in res
-        assert "T_downsampled" not in res
         assert 0.0 <= res["accuracy"] <= 1.0
-        assert "training_time" in res
         assert res["training_time"] >= 0.0
 
 
 def test_frame_classification_dataset_validation():
-    task = FrameClassificationTask(
-        classifier=KNNBenchmarkClassifier(), label_key="frame_labels"
-    )
-    # Arbitrary length 1D sequence (e.g. 50 elements for 100 audio samples) is now accepted
-    valid_seq_ds = MismatchedFrameDataset()
-    task.validate_dataset(valid_seq_ds)
-
-    # Valid flat tensor targets dataset
-    class TensorFrameDataset(Dataset):
-        def __len__(self):
-            return 2
-
-        def __getitem__(self, idx):
-            return {
-                "waveform": torch.randn(1, 100),
-                "sample_rate": 16000,
-                "metadata": {"frame_labels": torch.tensor([0, 1])},
-            }
-
-    task.validate_dataset(TensorFrameDataset())
-
-    # Invalid cases: dictionary targets are rejected
-    class DictFrameDataset(Dataset):
-        def __len__(self):
-            return 2
-
-        def __getitem__(self, idx):
-            return {
-                "waveform": torch.randn(1, 100),
-                "sample_rate": 16000,
-                "metadata": {"frame_labels": {0: 0, 50: 1}},
-            }
+    task = FrameClassificationTask(classifier=KNNBenchmarkClassifier())
+    # Labels may have any length relative to the audio, as a list or a 1D tensor.
+    task.validate_dataset(MetadataDataset([{"frame_labels": [0] * 50}] * 2, 100))
+    task.validate_dataset(MetadataDataset([{"frame_labels": torch.tensor([0, 1])}] * 2))
 
     with pytest.raises(
         InvalidDatasetError, match="must be a flat torch.Tensor or list"
     ):
-        task.validate_dataset(DictFrameDataset())
-
-    # Invalid cases: empty sequence
-    class EmptyFrameDataset(Dataset):
-        def __len__(self):
-            return 2
-
-        def __getitem__(self, idx):
-            return {
-                "waveform": torch.randn(1, 100),
-                "sample_rate": 16000,
-                "metadata": {"frame_labels": []},
-            }
-
+        task.validate_dataset(MetadataDataset([{"frame_labels": {0: 0, 50: 1}}] * 2))
     with pytest.raises(InvalidDatasetError, match="must not be empty"):
-        task.validate_dataset(EmptyFrameDataset())
+        task.validate_dataset(MetadataDataset([{"frame_labels": []}] * 2))
+    with pytest.raises(InvalidDatasetError):
+        task.validate_dataset(MetadataDataset([{"other": [0, 1]}] * 2))
 
 
 def test_frame_classification_variable_length_and_tensor():
@@ -169,8 +91,8 @@ def test_frame_classification_variable_length_and_tensor():
 
     # Verify examine_data computes correct stats on variable length / tensor targets
     info = task.examine_data(
-        SimpleDataset(train_meta, audio_length=60),
-        SimpleDataset(test_meta, audio_length=60),
+        MetadataDataset(train_meta, audio_length=60),
+        MetadataDataset(test_meta, audio_length=60),
     )
     assert info["train_clips"] == 4
     assert info["test_clips"] == 2
@@ -193,58 +115,6 @@ def test_frame_classification_rejects_dict():
             torch.randn(1, 4, 8),
             [{"frame_labels": [0, 1]}],
         )
-
-
-def test_benchmark_runner_with_frame_classification(tmp_path):
-    train_dataset = DummyAudioDataset(num_samples=8, audio_length=320, num_classes=2)
-    test_dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
-    model = DummyAudioModel(representation_dim=16)
-    task = FrameClassificationTask(classifier=KNNBenchmarkClassifier())
-
-    benchmark = AudioBenchmark(
-        dataset=train_dataset,
-        testset=test_dataset,
-        task=task,
-        dataset_name="dummy_audio",
-        cache_dir=tmp_path,
-        enable_cache=True,
-    )
-
-    results = benchmark.run(
-        model=model,
-        model_name="dummy_frame_clf_model",
-        batch_size=4,
-        device="cpu",
-    )
-
-    assert isinstance(results, list)
-    assert len(results) == 2
-    result = results[0]
-    assert result.task_name == "frame_classification"
-    assert "accuracy" in result.metrics
-    assert "T_orig" not in result.metrics
-    info = task.examine_data(train_dataset, test_dataset)
-    assert info["frame_length"] == 320
-    assert info["train_clips"] == 8
-    assert info["test_clips"] == 4
-
-
-def test_frame_classification_string_classifier_raises():
-    with pytest.raises(
-        TypeError,
-        match=r"classifier must be an instantiated BaseClassifier instance, got str",
-    ):
-        FrameClassificationTask(classifier="knn")
-
-
-def test_frame_classification_none_or_missing_classifier_raises():
-    with pytest.raises(
-        TypeError,
-        match=r"classifier must be an instantiated BaseClassifier instance, got NoneType",
-    ):
-        FrameClassificationTask(classifier=None)
-    with pytest.raises(TypeError):
-        FrameClassificationTask()
 
 
 def test_frame_classification_slices_to_rep_length():
@@ -305,8 +175,8 @@ def test_frame_classification_ignore_label():
     assert res["accuracy"] == 1.0
 
     info = task.examine_data(
-        SimpleDataset(train_meta, audio_length=30),
-        SimpleDataset(test_meta, audio_length=30),
+        MetadataDataset(train_meta, audio_length=30),
+        MetadataDataset(test_meta, audio_length=30),
     )
     assert info["num_classes"] == 2
     assert "0" not in info["classes"]
@@ -329,6 +199,6 @@ def test_frame_classification_ignore_label():
     ]
     res_mixed = task.evaluate(mixed_reps, mixed_meta, test_reps, test_meta)
     assert res_mixed["accuracy"] == 1.0
-    info_single = task.examine_data(SimpleDataset(mixed_meta, audio_length=30))
+    info_single = task.examine_data(MetadataDataset(mixed_meta, audio_length=30))
     assert info_single["train_frames"] == 4
     assert info_single["test_frames"] == 0

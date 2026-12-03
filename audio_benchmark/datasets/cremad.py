@@ -1,6 +1,5 @@
 """CREMA-D dataset implementation for audio benchmark."""
 
-import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,12 +12,12 @@ class CREMADDataset(Dataset):
     """CREMA-D audio dataset for emotion recognition benchmarking.
 
     Loads the CREMA-D dataset from Hugging Face ("AbstractTTS/CREMA-D") and provides
-    deterministic train and validation splits.
+    deterministic 80/20 train and validation splits of its single "train" split. The
+    label is the ``major_emotion`` column.
 
     Args:
         split: Dataset split to load ('train' or 'val').
-        data_dir: Optional path or cache directory for dataset storage. If None,
-            uses the DATA_PATH environment variable if set.
+        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
         seed: Random seed used for deterministic 80/20 train/val split. Defaults to 42.
 
     Raises:
@@ -36,19 +35,13 @@ class CREMADDataset(Dataset):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
 
         super().__init__()
-        self.split = split
-        self.data_dir = (
-            str(data_dir) if data_dir is not None else os.getenv("DATA_PATH")
-        )
-        self.seed = seed
-
         full_dataset = load_dataset(
             "AbstractTTS/CREMA-D",
-            cache_dir=self.data_dir,
+            cache_dir=None if data_dir is None else str(data_dir),
             split="train",
         )
 
-        generator = torch.Generator().manual_seed(self.seed)
+        generator = torch.Generator().manual_seed(seed)
         trainset, valset = random_split(full_dataset, [0.8, 0.2], generator=generator)
 
         self.dataset = trainset if split == "train" else valset

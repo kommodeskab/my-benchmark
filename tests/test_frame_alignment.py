@@ -1,10 +1,14 @@
-"""Tests for temporal downsampling utility."""
+"""Tests for frame alignment utilities."""
 
 import numpy as np
 import pytest
 import torch
 
-from audio_benchmark.tasks.downsampling import align_features_to_targets
+from audio_benchmark.exceptions import InvalidDatasetError
+from audio_benchmark.tasks.frame_alignment import (
+    align_features_to_targets,
+    parse_frame_targets,
+)
 
 
 def test_align_features_linear_interpolation_downsampling():
@@ -50,6 +54,12 @@ def test_align_features_identity_and_single_frame():
     expected = torch.tensor([[42.0, 84.0], [42.0, 84.0], [42.0, 84.0]])
     assert torch.allclose(aligned_single, expected)
 
+    # Four frames downsampled to one frame is their mean
+    reps_4 = torch.tensor([[1.0], [2.0], [3.0], [4.0]], dtype=torch.float32)
+    assert torch.allclose(
+        align_features_to_targets(reps_4, target_len=1), torch.tensor([[2.5]])
+    )
+
 
 def test_align_features_validation():
     reps = torch.ones((4, 8), dtype=torch.float32)
@@ -71,41 +81,38 @@ def test_align_features_validation():
 
 
 def test_parse_frame_targets_tensor_and_sequence():
-    from audio_benchmark.exceptions import InvalidDatasetError
-    from audio_benchmark.tasks.downsampling import parse_frame_targets
-
     # Uniform sequence
-    vals = parse_frame_targets([10, 20, 30])
+    vals = parse_frame_targets([10, 20, 30], key_name="k")
     assert vals == [10, 20, 30]
 
     # Flat torch.Tensor
-    vals_tensor = parse_frame_targets(torch.tensor([10.0, 20.0, 30.0]))
+    vals_tensor = parse_frame_targets(torch.tensor([10.0, 20.0, 30.0]), key_name="k")
     assert vals_tensor == [10.0, 20.0, 30.0]
 
     # Error cases: empty sequence or empty tensor
     with pytest.raises(InvalidDatasetError, match="must not be empty"):
-        parse_frame_targets([])
+        parse_frame_targets([], key_name="k")
 
     with pytest.raises(InvalidDatasetError, match="must not be empty"):
-        parse_frame_targets(torch.empty(0))
+        parse_frame_targets(torch.empty(0), key_name="k")
 
     # Error cases: multi-dimensional tensor
     with pytest.raises(InvalidDatasetError, match="must be 1D"):
-        parse_frame_targets(torch.ones((3, 2)))
+        parse_frame_targets(torch.ones((3, 2)), key_name="k")
 
     # Error cases: dictionary is no longer allowed
     with pytest.raises(
         InvalidDatasetError, match="must be a flat torch.Tensor or list"
     ):
-        parse_frame_targets({0: 10, 50: 20})
+        parse_frame_targets({0: 10, 50: 20}, key_name="k")
 
     # Error cases: invalid container types
     with pytest.raises(
         InvalidDatasetError, match="must be a flat torch.Tensor or list"
     ):
-        parse_frame_targets((10, 20))
+        parse_frame_targets((10, 20), key_name="k")
 
     with pytest.raises(
         InvalidDatasetError, match="must be a flat torch.Tensor or list"
     ):
-        parse_frame_targets("invalid")
+        parse_frame_targets("invalid", key_name="k")

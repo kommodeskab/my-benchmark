@@ -1,6 +1,7 @@
 """Downstream classification models for audio representation benchmarking."""
 
 from abc import ABC, abstractmethod
+from typing import Self
 
 import torch
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
@@ -12,6 +13,7 @@ from torch import nn
 from audio_benchmark.utils import (
     TorchMLP,
     TorchTransformerEncoder,
+    as_sequence,
     fit_feature_scaler,
     predict_torch_model,
     resolve_device,
@@ -21,18 +23,25 @@ from audio_benchmark.utils import (
 
 
 class BaseClassifier(ABC):
-    """Abstract base class for downstream benchmark classifiers."""
+    """Abstract base class for downstream benchmark classifiers.
+
+    Attributes:
+        accepts_sequence: If True, the task passes unpooled sequences of shape
+            (N, T', C') to ``fit``/``predict``. If False, features are pooled to (N, C) first.
+    """
+
+    accepts_sequence: bool = False
 
     @abstractmethod
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "BaseClassifier":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Train the classifier on representation features X and labels y.
 
         Args:
             X: Input feature representations of shape (N, C) or (N, T', C').
-            y: Target class labels of shape (N,).
+            y: Integer class labels of shape (N,), encoded as 0..num_classes-1.
 
         Returns:
-            BaseClassifier: Fitted classifier instance.
+            The fitted classifier instance.
         """
 
     @abstractmethod
@@ -44,6 +53,17 @@ class BaseClassifier(ABC):
 
         Returns:
             torch.Tensor: Predicted class labels of shape (N,).
+        """
+
+    @abstractmethod
+    def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
+        """Predict class probabilities for features X.
+
+        Args:
+            X: Input feature representations of shape (N, C) or (N, T', C').
+
+        Returns:
+            torch.Tensor: Class probabilities of shape (N, num_classes); rows sum to one.
         """
 
     def evaluate(self, X_test: torch.Tensor, y_test: torch.Tensor) -> dict[str, float]:
@@ -70,61 +90,38 @@ class BaseClassifier(ABC):
         }
 
 
-class LinearBenchmarkClassifier(BaseClassifier):
-    """Linear downstream classifier (Logistic Regression or Ridge Classifier).
+class RidgeBenchmarkClassifier(BaseClassifier):
+    """Ridge downstream classifier (scikit-learn ``RidgeClassifier``).
 
     Args:
-        C: Inverse regularization strength for logistic regression (smaller values specify stronger regularization).
-        max_iter: Maximum number of solver iterations.
-        random_state: Seed used by the random number generator.
-        model_type: Linear model variant: 'logistic' (default) or 'ridge'.
+        random_state: Seed passed to ``RidgeClassifier``. Only used by the 'sag'/'saga'
+            solvers, which the default 'auto' solver does not select for dense inputs.
         normalize_features: Whether to standardize input features to zero mean and unit variance.
     """
 
     def __init__(
         self,
-        C: float = 1.0,
-        max_iter: int = 1000,
         random_state: int | None = 42,
-        model_type: str = "logistic",
         normalize_features: bool = True,
     ):
-        self.C = C
-        self.max_iter = max_iter
         self.random_state = random_state
         self.normalize_features = normalize_features
         self.scaler: StandardScaler | None = None
+        self.model = RidgeClassifier(random_state=random_state, copy_X=False)
 
-        norm_type = str(model_type).lower().strip()
-        if norm_type == "ridge":
-            self.model_type = "ridge"
-            self.model: LogisticRegression | RidgeClassifier = RidgeClassifier(
-                random_state=random_state,
-                copy_X=False,
-            )
-        elif norm_type == "logistic":
-            self.model_type = "logistic"
-            self.model = LogisticRegression(
-                C=C, max_iter=max_iter, random_state=random_state
-            )
-        else:
-            raise ValueError(
-                f"Unknown model_type: '{model_type}'. Supported: 'logistic', 'ridge'."
-            )
-
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "LinearBenchmarkClassifier":
-        """Fit the linear classifier on features X and labels y.
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
+        """Fit the ridge classifier on features X and labels y.
 
         Args:
             X: Input feature matrix of shape (N, C).
             y: Target class labels of shape (N,).
 
         Returns:
-            LinearBenchmarkClassifier: Fitted classifier instance.
+            The fitted classifier instance.
         """
         self.scaler = fit_feature_scaler(X) if self.normalize_features else None
         X_np = transform_features_numpy(X, self.scaler)
-        if self.scaler is None and self.model_type == "ridge":
+        if self.scaler is None:
             # copy_X=False mutates X_np in place; copy only when not already materialized by scaler.
             X_np = X_np.copy()
         y_np = y.detach().cpu().numpy().ravel()
@@ -144,21 +141,88 @@ class LinearBenchmarkClassifier(BaseClassifier):
         return torch.as_tensor(self.model.predict(X_np))
 
     def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
-        """Predict class probabilities for features X (when supported, e.g. LogisticRegression).
+        """Predict class scores for features X, normalized with a softmax.
+
+        ``RidgeClassifier`` has no probabilistic model; the softmax of its decision
+        function gives scores that sum to one but are not calibrated probabilities.
 
         Args:
             X: Input feature matrix of shape (N, C).
 
         Returns:
-            torch.Tensor: Predicted class probabilities of shape (N, num_classes).
-
-        Raises:
-            AttributeError: If the underlying linear model does not support predict_proba.
+            torch.Tensor: Class scores of shape (N, num_classes), columns ordered by sorted class label.
         """
-        if not hasattr(self.model, "predict_proba"):
-            raise AttributeError(
-                f"{self.model.__class__.__name__} does not support predict_proba."
-            )
+        X_np = transform_features_numpy(X, self.scaler)
+        scores = torch.as_tensor(self.model.decision_function(X_np))
+        if scores.ndim == 1:
+            # Binary RidgeClassifier returns one score per sample for the positive class.
+            scores = torch.stack([-scores, scores], dim=1)
+        return torch.softmax(scores, dim=1)
+
+
+class LogisticBenchmarkClassifier(BaseClassifier):
+    """Logistic regression downstream classifier (scikit-learn ``LogisticRegression``).
+
+    Args:
+        C: Inverse regularization strength (smaller values specify stronger regularization).
+        max_iter: Maximum number of solver iterations.
+        random_state: Seed passed to ``LogisticRegression``.
+        normalize_features: Whether to standardize input features to zero mean and unit variance.
+    """
+
+    def __init__(
+        self,
+        C: float = 1.0,
+        max_iter: int = 1000,
+        random_state: int | None = 42,
+        normalize_features: bool = True,
+    ):
+        self.C = C
+        self.max_iter = max_iter
+        self.random_state = random_state
+        self.normalize_features = normalize_features
+        self.scaler: StandardScaler | None = None
+        self.model = LogisticRegression(
+            C=C, max_iter=max_iter, random_state=random_state
+        )
+
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
+        """Fit the logistic regression classifier on features X and labels y.
+
+        Args:
+            X: Input feature matrix of shape (N, C).
+            y: Target class labels of shape (N,).
+
+        Returns:
+            The fitted classifier instance.
+        """
+        self.scaler = fit_feature_scaler(X) if self.normalize_features else None
+        X_np = transform_features_numpy(X, self.scaler)
+        y_np = y.detach().cpu().numpy().ravel()
+        self.model.fit(X_np, y_np)
+        return self
+
+    def predict(self, X: torch.Tensor) -> torch.Tensor:
+        """Predict class labels for features X.
+
+        Args:
+            X: Input feature matrix of shape (N, C).
+
+        Returns:
+            torch.Tensor: Predicted class labels of shape (N,).
+        """
+        X_np = transform_features_numpy(X, self.scaler)
+        return torch.as_tensor(self.model.predict(X_np))
+
+    def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
+        """Predict class probabilities for features X.
+
+        Args:
+            X: Input feature matrix of shape (N, C).
+
+        Returns:
+            torch.Tensor: Class probabilities of shape (N, num_classes), columns ordered by sorted class label.
+        """
         X_np = transform_features_numpy(X, self.scaler)
         return torch.as_tensor(self.model.predict_proba(X_np))
 
@@ -189,7 +253,7 @@ class KNNBenchmarkClassifier(BaseClassifier):
             n_neighbors=n_neighbors, metric=metric, weights=weights
         )
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "KNNBenchmarkClassifier":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Fit the KNN classifier on features X and labels y.
 
         Args:
@@ -197,12 +261,19 @@ class KNNBenchmarkClassifier(BaseClassifier):
             y: Target class labels of shape (N,).
 
         Returns:
-            KNNBenchmarkClassifier: Fitted classifier instance.
+            The fitted classifier instance.
+
+        Raises:
+            ValueError: If there are fewer training samples than n_neighbors.
         """
+        if X.shape[0] < self.n_neighbors:
+            raise ValueError(
+                f"KNNBenchmarkClassifier needs at least n_neighbors={self.n_neighbors} "
+                f"training samples, got {X.shape[0]}."
+            )
         self.scaler = fit_feature_scaler(X) if self.normalize_features else None
         X_np = transform_features_numpy(X, self.scaler)
         y_np = y.detach().cpu().numpy().ravel()
-        self.model.n_neighbors = min(self.n_neighbors, len(X_np))
         self.model.fit(X_np, y_np)
         return self
 
@@ -217,6 +288,18 @@ class KNNBenchmarkClassifier(BaseClassifier):
         """
         X_np = transform_features_numpy(X, self.scaler)
         return torch.as_tensor(self.model.predict(X_np))
+
+    def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
+        """Predict class probabilities (neighbor vote fractions) for features X.
+
+        Args:
+            X: Input feature matrix of shape (N, C).
+
+        Returns:
+            torch.Tensor: Class probabilities of shape (N, num_classes), columns ordered by sorted class label.
+        """
+        X_np = transform_features_numpy(X, self.scaler)
+        return torch.as_tensor(self.model.predict_proba(X_np))
 
 
 class MLPBenchmarkClassifier(BaseClassifier):
@@ -263,25 +346,23 @@ class MLPBenchmarkClassifier(BaseClassifier):
         self.scaler: StandardScaler | None = None
         self.model: TorchMLP | None = None
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "MLPBenchmarkClassifier":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Train the MLP classifier on features X and labels y.
 
         Args:
             X: Input feature representations of shape (N, C).
-            y: Target class labels of shape (N,).
+            y: Integer class labels of shape (N,), encoded as 0..num_classes-1.
 
         Returns:
-            MLPBenchmarkClassifier: Fitted classifier instance.
+            The fitted classifier instance.
         """
         X_t = X.detach()
         y_t = y.detach().to(dtype=torch.long)
         self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
 
-        in_dim = X_t.shape[1]
-        num_classes = int(y_t.max().item()) + 1
         self.model = TorchMLP(
-            in_dim=in_dim,
-            out_dim=num_classes,
+            in_dim=X_t.shape[1],
+            out_dim=int(y_t.max().item()) + 1,
             hidden_dim=self.hidden_dim,
             dropout=self.dropout,
             num_layers=self.num_layers,
@@ -298,7 +379,7 @@ class MLPBenchmarkClassifier(BaseClassifier):
             weight_decay=self.weight_decay,
             device=self.device,
             show_progress=self.show_progress,
-            desc="Training MLPClassifier",
+            desc="Training MLPBenchmarkClassifier",
             scaler=self.scaler,
         )
         return self
@@ -315,18 +396,34 @@ class MLPBenchmarkClassifier(BaseClassifier):
         Raises:
             RuntimeError: If the classifier has not been fitted yet.
         """
-        if self.model is None:
-            raise RuntimeError("Classifier has not been fitted yet.")
         if X.shape[0] == 0:
             return torch.empty(0, dtype=torch.long)
-        logits = predict_torch_model(
+        return self._logits(X).argmax(dim=-1)
+
+    def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
+        """Predict class probabilities (softmax of the logits) for features X.
+
+        Args:
+            X: Input feature representations of shape (N, C).
+
+        Returns:
+            torch.Tensor: Class probabilities of shape (N, num_classes).
+
+        Raises:
+            RuntimeError: If the classifier has not been fitted yet.
+        """
+        return torch.softmax(self._logits(X), dim=-1)
+
+    def _logits(self, X: torch.Tensor) -> torch.Tensor:
+        if self.model is None:
+            raise RuntimeError("Classifier has not been fitted yet.")
+        return predict_torch_model(
             model=self.model,
             X=X.detach(),
             batch_size=self.batch_size,
             device=self.device,
             scaler=self.scaler,
         )
-        return logits.argmax(dim=-1)
 
 
 class TransformerBenchmarkClassifier(BaseClassifier):
@@ -394,27 +491,23 @@ class TransformerBenchmarkClassifier(BaseClassifier):
         self.scaler: StandardScaler | None = None
         self.model: TorchTransformerEncoder | None = None
 
-    def fit(self, X: torch.Tensor, y: torch.Tensor) -> "TransformerBenchmarkClassifier":
+    def fit(self, X: torch.Tensor, y: torch.Tensor) -> Self:
         """Train the transformer classifier on representation sequences X and labels y.
 
         Args:
             X: Input sequence representations of shape (N, T', C') or (N, C').
-            y: Target class labels of shape (N,).
+            y: Integer class labels of shape (N,), encoded as 0..num_classes-1.
 
         Returns:
-            TransformerBenchmarkClassifier: Fitted classifier instance.
+            The fitted classifier instance.
         """
-        X_t = X.detach()
-        if X_t.ndim == 2:
-            X_t = X_t.unsqueeze(1)
+        X_t = as_sequence(X.detach())
         y_t = y.detach().to(dtype=torch.long)
         self.scaler = fit_feature_scaler(X_t) if self.normalize_features else None
 
-        in_dim = X_t.shape[-1]
-        num_classes = int(y_t.max().item()) + 1
         self.model = TorchTransformerEncoder(
-            in_dim=in_dim,
-            out_dim=num_classes,
+            in_dim=X_t.shape[-1],
+            out_dim=int(y_t.max().item()) + 1,
             d_model=self.d_model,
             nhead=self.nhead,
             num_layers=self.num_layers,
@@ -434,7 +527,7 @@ class TransformerBenchmarkClassifier(BaseClassifier):
             weight_decay=self.weight_decay,
             device=self.device,
             show_progress=self.show_progress,
-            desc="Training TransformerClassifier",
+            desc="Training TransformerBenchmarkClassifier",
             scaler=self.scaler,
         )
         return self
@@ -451,18 +544,31 @@ class TransformerBenchmarkClassifier(BaseClassifier):
         Raises:
             RuntimeError: If the classifier has not been fitted yet.
         """
-        if self.model is None:
-            raise RuntimeError("Classifier has not been fitted yet.")
         if X.shape[0] == 0:
             return torch.empty(0, dtype=torch.long)
-        X_t = X.detach()
-        if X_t.ndim == 2:
-            X_t = X_t.unsqueeze(1)
-        logits = predict_torch_model(
+        return self._logits(X).argmax(dim=-1)
+
+    def predict_proba(self, X: torch.Tensor) -> torch.Tensor:
+        """Predict class probabilities (softmax of the logits) for representations X.
+
+        Args:
+            X: Input sequence representations of shape (N, T', C') or (N, C').
+
+        Returns:
+            torch.Tensor: Class probabilities of shape (N, num_classes).
+
+        Raises:
+            RuntimeError: If the classifier has not been fitted yet.
+        """
+        return torch.softmax(self._logits(X), dim=-1)
+
+    def _logits(self, X: torch.Tensor) -> torch.Tensor:
+        if self.model is None:
+            raise RuntimeError("Classifier has not been fitted yet.")
+        return predict_torch_model(
             model=self.model,
-            X=X_t,
+            X=as_sequence(X.detach()),
             batch_size=self.batch_size,
             device=self.device,
             scaler=self.scaler,
         )
-        return logits.argmax(dim=-1)

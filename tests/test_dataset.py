@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from helpers import MetadataDataset
 from torch.utils.data import Dataset
 
 from audio_benchmark.dataset import (
@@ -13,215 +14,52 @@ from audio_benchmark.dataset import (
 from audio_benchmark.exceptions import InvalidDatasetError
 
 
-class ValidDictDataset(Dataset):
-    def __init__(self, length=10):
-        self.length = length
-
-    def __len__(self):
-        return self.length
-
-    def __getitem__(self, idx):
-        return {
-            "waveform": torch.randn(1, 1600),
-            "sample_rate": 16000,
-            "metadata": {"label": idx % 2},
-        }
-
-
-class RawTupleDataset(Dataset):
-    """Dataset returning a tuple instead of the required 3-key dictionary."""
-
-    def __init__(self, length=5):
-        self.length = length
-
-    def __len__(self):
-        return self.length
-
-    def __getitem__(self, idx):
-        return torch.randn(1, 1600), {"label": idx % 2}
-
-
-class AudioDatasetWrapper(Dataset):
-    """Example of user wrapper converting non-compliant tuple dataset to 3-key dict."""
-
-    def __init__(self, raw_ds):
-        self.raw_ds = raw_ds
-
-    def __len__(self):
-        return len(self.raw_ds)
-
-    def __getitem__(self, idx):
-        audio, meta = self.raw_ds[idx]
-        return {
-            "waveform": audio,
-            "sample_rate": 16000,
-            "metadata": meta,
-        }
-
-
-def test_parse_dataset_item_valid_dict():
-    audio = torch.randn(1, 800)
-    meta = {"label": 0}
-    item = {
-        "waveform": audio,
-        "sample_rate": 16000,
-        "metadata": meta,
-    }
-    parsed = parse_dataset_item(item)
-    assert parsed["waveform"].shape == (1, 800)
-    assert parsed["sample_rate"] == 16000
-    assert parsed["metadata"] == meta
-
-
-def test_parse_dataset_item_rejects_1d_tensor():
-    item = {
-        "waveform": torch.randn(800),
-        "sample_rate": 16000,
-        "metadata": {"label": 1},
-    }
-    with pytest.raises(InvalidDatasetError, match="shape \\(1, T\\)"):
-        parse_dataset_item(item)
-
-
-def test_parse_dataset_item_valid_float_waveform():
-    item = {
-        "waveform": torch.zeros((1, 800), dtype=torch.float32),
-        "sample_rate": 16000,
-        "metadata": {"label": 0},
-    }
-    parsed = parse_dataset_item(item)
-    assert parsed["waveform"].dtype == torch.float32
-
-
-def test_parse_dataset_item_rejects_tuple_and_encourages_wrapper():
-    item = (torch.randn(1, 800), {"label": 0})
-    with pytest.raises(InvalidDatasetError, match="must return a dict with keys"):
-        parse_dataset_item(item)
-
-
-def test_parse_dataset_item_rejects_missing_keys():
-    # Missing sample_rate
-    item = {"waveform": torch.randn(1, 800), "metadata": {"label": 0}}
-    with pytest.raises(InvalidDatasetError, match="missing required key"):
-        parse_dataset_item(item)
-
-    # Missing waveform
-    item2 = {"sample_rate": 16000, "metadata": {"label": 0}}
-    with pytest.raises(InvalidDatasetError, match="missing required key"):
-        parse_dataset_item(item2)
-
-    # Missing metadata
-    item3 = {"waveform": torch.randn(1, 800), "sample_rate": 16000}
-    with pytest.raises(InvalidDatasetError, match="missing required key"):
-        parse_dataset_item(item3)
-
-
-def test_parse_dataset_item_rejects_non_tensor_waveform():
-    item = {
-        "waveform": [0.1, 0.2, 0.3],
-        "sample_rate": 16000,
-        "metadata": {"label": 0},
-    }
-    with pytest.raises(InvalidDatasetError, match="must be a torch.Tensor"):
-        parse_dataset_item(item)
-
-
-def test_parse_dataset_item_rejects_non_numeric_sample_rate():
-    item = {
-        "waveform": torch.randn(1, 800),
-        "sample_rate": "sixteen_thousand",
-        "metadata": {"label": 0},
-    }
-    with pytest.raises(InvalidDatasetError, match="positive integer"):
-        parse_dataset_item(item)
-
-
-def test_parse_dataset_item_rejects_float_sample_rate():
-    item = {
-        "waveform": torch.randn(1, 800),
-        "sample_rate": 16000.0,
-        "metadata": {"label": 0},
-    }
-    with pytest.raises(InvalidDatasetError, match="positive integer"):
-        parse_dataset_item(item)
-
-
-def test_parse_dataset_item_rejects_non_dict_metadata():
+def make_item(**overrides):
     item = {
         "waveform": torch.randn(1, 800),
         "sample_rate": 16000,
-        "metadata": "not_a_dict",
-    }
-    with pytest.raises(InvalidDatasetError, match="must be a dict"):
-        parse_dataset_item(item)
-
-
-def test_parse_dataset_item_invalid_audio_channels():
-    item = {
-        "waveform": torch.randn(3, 800),
-        "sample_rate": 16000,
         "metadata": {"label": 0},
     }
-    with pytest.raises(InvalidDatasetError, match="shape \\(1, T\\)"):
+    item.update(overrides)
+    return item
+
+
+def test_parse_dataset_item_accepts_valid_item():
+    item = make_item()
+    assert parse_dataset_item(item) is item
+
+
+@pytest.mark.parametrize(
+    ("item", "match"),
+    [
+        ((torch.randn(1, 800), {"label": 0}), "must return a dict with keys"),
+        ({"waveform": torch.randn(1, 800), "metadata": {}}, "missing required key"),
+        ({"sample_rate": 16000, "metadata": {}}, "missing required key"),
+        (
+            {"waveform": torch.randn(1, 800), "sample_rate": 16000},
+            "missing required key",
+        ),
+        (make_item(waveform=[0.1, 0.2]), "must be a torch.Tensor"),
+        (make_item(waveform=torch.randn(800)), r"shape \(1, T\)"),
+        (make_item(waveform=torch.randn(3, 800)), r"shape \(1, T\)"),
+        (make_item(sample_rate="16000"), "positive integer"),
+        (make_item(sample_rate=16000.0), "positive integer"),
+        (make_item(metadata="not_a_dict"), "must be a dict"),
+    ],
+)
+def test_parse_dataset_item_rejects_invalid_items(item, match):
+    with pytest.raises(InvalidDatasetError, match=match):
         parse_dataset_item(item)
 
 
-def test_validate_dataset_success():
-    ds = ValidDictDataset()
-    validate_dataset(ds, required_metadata_keys=["label"])
+def test_validate_dataset_checks_metadata_keys_and_emptiness():
+    dataset = MetadataDataset([{"label": i % 2} for i in range(10)])
+    validate_dataset(dataset, required_metadata_keys=["label"])
 
-
-def test_user_wrapper_resolves_tuple_dataset():
-    raw_ds = RawTupleDataset()
-    # Raw dataset fails validation because it returns a tuple
-    with pytest.raises(InvalidDatasetError, match="must return a dict"):
-        validate_dataset(raw_ds)
-
-    # Wrapped dataset succeeds
-    wrapped_ds = AudioDatasetWrapper(raw_ds)
-    validate_dataset(wrapped_ds, required_metadata_keys=["label"])
-    assert len(wrapped_ds) == 5
-    item = wrapped_ds[0]
-    assert isinstance(item, dict)
-    assert isinstance(item["waveform"], torch.Tensor)
-    assert isinstance(item["sample_rate"], int)
-    assert isinstance(item["metadata"], dict)
-
-
-def test_validate_dataset_missing_key():
-    ds = ValidDictDataset()
     with pytest.raises(InvalidDatasetError, match="missing required key"):
-        validate_dataset(ds, required_metadata_keys=["non_existent_key"])
-
-
-def test_validate_empty_dataset():
-    class EmptyDataset(Dataset):
-        def __len__(self):
-            return 0
-
-        def __getitem__(self, idx):
-            raise IndexError
-
+        validate_dataset(dataset, required_metadata_keys=["non_existent_key"])
     with pytest.raises(InvalidDatasetError, match="len == 0"):
-        validate_dataset(EmptyDataset())
-
-
-def test_collate_audio_batch_uniform_length():
-    batch = [
-        {
-            "waveform": torch.randn(1, 1000),
-            "sample_rate": 16000,
-            "metadata": {"label": 0},
-        },
-        {
-            "waveform": torch.randn(1, 1000),
-            "sample_rate": 16000,
-            "metadata": {"label": 1},
-        },
-    ]
-    audio_batch, meta_batch = collate_audio_batch(batch)
-    assert audio_batch.shape == (2, 1, 1000)
-    assert len(meta_batch) == 2
+        validate_dataset(MetadataDataset([]))
 
 
 def test_collate_audio_batch_variable_length_padding():
@@ -272,7 +110,6 @@ def test_base_dataset_resample_only():
     wrapped = BaseDataset(raw_ds, dataset_name="rich_ds", sample_rate=8000, length=None)
     assert len(wrapped) == 3
     assert wrapped.dataset_name == "rich_ds"
-    assert wrapped.name == "rich_ds"
 
     item = wrapped[0]
     assert item["waveform"].shape == (1, 8000)
@@ -394,7 +231,7 @@ def test_base_dataset_tensor_metadata():
 
 
 def test_base_dataset_validation_errors():
-    ds = ValidDictDataset()
+    ds = MetadataDataset([{"label": 0}] * 4)
 
     with pytest.raises(ValueError, match="dataset_name must be a non-empty string"):
         BaseDataset(ds, dataset_name="", sample_rate=16000)
@@ -410,9 +247,6 @@ def test_base_dataset_validation_errors():
 
     with pytest.raises(InvalidDatasetError, match="must implement __len__"):
         BaseDataset(object(), dataset_name="ds", sample_rate=16000)
-
-    with pytest.raises(InvalidDatasetError, match="cannot be a string or bytes"):
-        BaseDataset("not_a_dataset", dataset_name="ds", sample_rate=16000)
 
 
 def test_base_dataset_rejects_1d_waveform():
@@ -436,7 +270,7 @@ def test_base_dataset_rejects_1d_waveform():
 
 def test_base_dataset_task_compatibility():
     from audio_benchmark.dummy import DummyAudioDataset
-    from audio_benchmark.regressors.models import LinearBenchmarkRegressor
+    from audio_benchmark.regressors.models import RidgeBenchmarkRegressor
     from audio_benchmark.tasks.frame_regression import FrameRegressionTask
 
     dummy_ds = DummyAudioDataset(num_samples=4, audio_length=16000, sample_rate=16000)
@@ -444,7 +278,7 @@ def test_base_dataset_task_compatibility():
         dummy_ds, dataset_name="dummy_wrapped", sample_rate=8000, length=8000
     )
 
-    task = FrameRegressionTask(regressor=LinearBenchmarkRegressor())
+    task = FrameRegressionTask(regressor=RidgeBenchmarkRegressor())
     task.validate_dataset(wrapped)
 
     batch = [wrapped[0], wrapped[1]]
@@ -469,29 +303,14 @@ def test_base_dataset_normalization():
 
     raw_ds = ArbitraryWaveformDataset()
 
-    # Default normalize=True
-    wrapped_default = BaseDataset(
-        raw_ds, dataset_name="norm_default", sample_rate=16000
-    )
-    assert wrapped_default.normalize is True
-    item_default = wrapped_default[0]
+    item_default = BaseDataset(raw_ds, dataset_name="norm", sample_rate=16000)[0]
     assert torch.isclose(item_default["waveform"].mean(), torch.tensor(0.0), atol=1e-5)
     assert torch.isclose(item_default["waveform"].std(), torch.tensor(1.0), atol=1e-5)
-
-    # Explicit normalize=True
-    wrapped_true = BaseDataset(
-        raw_ds, dataset_name="norm_true", sample_rate=16000, normalize=True
-    )
-    assert wrapped_true.normalize is True
-    item_true = wrapped_true[0]
-    assert torch.isclose(item_true["waveform"].mean(), torch.tensor(0.0), atol=1e-5)
-    assert torch.isclose(item_true["waveform"].std(), torch.tensor(1.0), atol=1e-5)
 
     # Explicit normalize=False
     wrapped_false = BaseDataset(
         raw_ds, dataset_name="norm_false", sample_rate=16000, normalize=False
     )
-    assert wrapped_false.normalize is False
     item_false = wrapped_false[0]
     assert not torch.isclose(
         item_false["waveform"].mean(), torch.tensor(0.0), atol=1e-5

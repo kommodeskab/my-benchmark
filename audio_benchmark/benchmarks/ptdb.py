@@ -4,27 +4,31 @@ from pathlib import Path
 
 from audio_benchmark.benchmark import AudioBenchmark
 from audio_benchmark.benchmarks._common import prepare_benchmark_datasets
-from audio_benchmark.classifiers.models import LinearBenchmarkClassifier
+from audio_benchmark.classifiers.models import RidgeBenchmarkClassifier
 from audio_benchmark.dataset import validate_subset_args
 from audio_benchmark.datasets.ptdb import PTDBTUGDataset
 from audio_benchmark.tasks.frame_classification import FrameClassificationTask
 
 
 class PTDBPitchClassificationBenchmark(AudioBenchmark):
-    """Pre-defined PTDB-TUG frame-level pitch classification benchmark.
+    """PTDB-TUG frame-level pitch classification benchmark.
 
-    Evaluates audio representation models on frame-level pitch bin classification
-    across 10 voiced cents bins (excluding unvoiced class 0 via ignore_label=0)
-    using a Ridge linear classifier head on a deterministic 80/20 train/validation
-    split of PTDB-TUG. Audio samples are resampled to 16 kHz and normalized without
-    fixed-length trimming via BaseDataset.
+    - Data: PTDB-TUG (Hugging Face "gilkeyio/ptdb-tug"), 80/20 random train/validation
+      split with a fixed split seed of 42. Each clip is trimmed to its voiced region plus
+      10 annotation frames on each side, so clips contain little silence.
+    - Audio: resampled to 16 kHz and normalized to zero mean and unit variance; clips keep
+      their own length.
+    - Task: ``FrameClassificationTask`` on ``cents_class`` (10 equal-width cents bins over
+      55-550 Hz, one label per 10 ms frame) with a ``RidgeBenchmarkClassifier`` head.
+      Unvoiced frames (class 0) are excluded from both training and scoring via
+      ``ignore_label=0``. Main metric: frame accuracy.
 
     Args:
-        max_size: Optional maximum number of samples to evaluate on for each split.
-            If provided, a deterministic random permutation (seed=seed) is used.
-        seed: Random seed used for deterministic subset sampling when max_size is set. Defaults to 42.
-        data_dir: Directory where PTDB-TUG data is cached.
-        cache_dir: Directory path for caching representations. Defaults to ".benchmark_cache".
+        max_size: Optional cap on the number of samples per split. The subset is a
+            deterministic random permutation drawn with ``seed``.
+        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
+        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
         enable_cache: Whether to cache extracted representations. Defaults to True.
 
     Raises:
@@ -41,44 +45,52 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         enable_cache: bool = True,
     ) -> None:
         """Initialize PTDBPitchClassificationBenchmark."""
+        # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(max_size, seed)
         train_ds, val_ds = prepare_benchmark_datasets(
-            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir),
-            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir),
+            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir, seed=42),
+            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir, seed=42),
             train_name="PTDB-TUG train",
             test_name="PTDB-TUG val",
+            sample_rate=16000,
+            length=None,
+            normalize=True,
             max_size=max_size,
             seed=seed,
         )
         super().__init__(
-            dataset=train_ds,
-            testset=val_ds,
+            train_dataset=train_ds,
+            test_dataset=val_ds,
             task=FrameClassificationTask(
-                classifier=LinearBenchmarkClassifier(model_type="ridge"),
+                classifier=RidgeBenchmarkClassifier(),
                 label_key="cents_class",
                 ignore_label=0,
             ),
-            dataset_name=train_ds.dataset_name,
-            testset_name=val_ds.dataset_name,
+            train_name=train_ds.dataset_name,
+            test_name=val_ds.dataset_name,
             cache_dir=cache_dir,
             enable_cache=enable_cache,
         )
 
 
 class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
-    """Pre-defined PTDB-TUG frame-level voice activity classification benchmark.
+    """PTDB-TUG frame-level voice activity classification benchmark.
 
-    Evaluates audio representation models on binary frame-level voice presence/silence
-    detection using the 'voice_activity' target and a Ridge linear classifier head on
-    a deterministic 80/20 train/validation split of PTDB-TUG. Audio samples are
-    resampled to 16 kHz and normalized without fixed-length trimming via BaseDataset.
+    - Data: PTDB-TUG (Hugging Face "gilkeyio/ptdb-tug"), 80/20 random train/validation
+      split with a fixed split seed of 42. Each clip is trimmed to its voiced region plus
+      10 annotation frames on each side, so clips contain little silence.
+    - Audio: resampled to 16 kHz and normalized to zero mean and unit variance; clips keep
+      their own length.
+    - Task: ``FrameClassificationTask`` on ``voice_activity`` (voiced/unvoiced, one label
+      per 10 ms frame) with a ``RidgeBenchmarkClassifier`` head. Main metric: frame
+      accuracy.
 
     Args:
-        max_size: Optional maximum number of samples to evaluate on for each split.
-            If provided, a deterministic random permutation (seed=seed) is used.
-        seed: Random seed used for deterministic subset sampling when max_size is set. Defaults to 42.
-        data_dir: Directory where PTDB-TUG data is cached.
-        cache_dir: Directory path for caching representations. Defaults to ".benchmark_cache".
+        max_size: Optional cap on the number of samples per split. The subset is a
+            deterministic random permutation drawn with ``seed``.
+        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
+        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
         enable_cache: Whether to cache extracted representations. Defaults to True.
 
     Raises:
@@ -95,24 +107,28 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         enable_cache: bool = True,
     ) -> None:
         """Initialize PTDBVoiceActivityClassificationBenchmark."""
+        # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(max_size, seed)
         train_ds, val_ds = prepare_benchmark_datasets(
-            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir),
-            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir),
+            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir, seed=42),
+            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir, seed=42),
             train_name="PTDB-TUG train",
             test_name="PTDB-TUG val",
+            sample_rate=16000,
+            length=None,
+            normalize=True,
             max_size=max_size,
             seed=seed,
         )
         super().__init__(
-            dataset=train_ds,
-            testset=val_ds,
+            train_dataset=train_ds,
+            test_dataset=val_ds,
             task=FrameClassificationTask(
-                classifier=LinearBenchmarkClassifier(model_type="ridge"),
+                classifier=RidgeBenchmarkClassifier(),
                 label_key="voice_activity",
             ),
-            dataset_name=train_ds.dataset_name,
-            testset_name=val_ds.dataset_name,
+            train_name=train_ds.dataset_name,
+            test_name=val_ds.dataset_name,
             cache_dir=cache_dir,
             enable_cache=enable_cache,
         )
