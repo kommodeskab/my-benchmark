@@ -23,9 +23,8 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
         max_size: Optional cap on the number of samples per split. The subset is a
             deterministic random permutation drawn with ``seed``.
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
+        data_dir: Hugging Face download directory for the raw dataset. If None, the
+            Hugging Face default is used.
 
     Raises:
         ValueError: If max_size is non-positive.
@@ -37,8 +36,6 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
     ) -> None:
         """Initialize VCTKGenderClassificationBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
@@ -46,8 +43,6 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
         train_ds, val_ds = prepare_benchmark_datasets(
             train_dataset=VCTKDataset(split="train", data_dir=data_dir),
             test_dataset=VCTKDataset(split="val", data_dir=data_dir),
-            train_name="VCTK train",
-            test_name="VCTK val",
             sample_rate=16000,
             length=48000,
             normalize=True,
@@ -61,8 +56,4 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
                 classifier=RidgeBenchmarkClassifier(),
                 label_key="gender",
             ),
-            train_name=train_ds.dataset_name,
-            test_name=val_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )

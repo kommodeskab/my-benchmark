@@ -27,9 +27,8 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         max_size: Optional cap on the number of samples per split. The subset is a
             deterministic random permutation drawn with ``seed``.
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
+        data_dir: Hugging Face download directory for the raw dataset. If None, the
+            Hugging Face default is used.
 
     Raises:
         ValueError: If max_size is non-positive.
@@ -41,8 +40,6 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
     ) -> None:
         """Initialize PTDBPitchClassificationBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
@@ -50,8 +47,6 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         train_ds, val_ds = prepare_benchmark_datasets(
             train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir, seed=42),
             test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir, seed=42),
-            train_name="PTDB-TUG train",
-            test_name="PTDB-TUG val",
             sample_rate=16000,
             length=None,
             normalize=True,
@@ -66,10 +61,6 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
                 label_key="cents_class",
                 ignore_label=0,
             ),
-            train_name=train_ds.dataset_name,
-            test_name=val_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )
 
 
@@ -89,9 +80,8 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         max_size: Optional cap on the number of samples per split. The subset is a
             deterministic random permutation drawn with ``seed``.
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
+        data_dir: Hugging Face download directory for the raw dataset. If None, the
+            Hugging Face default is used.
 
     Raises:
         ValueError: If max_size is non-positive.
@@ -103,8 +93,6 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
     ) -> None:
         """Initialize PTDBVoiceActivityClassificationBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
@@ -112,8 +100,6 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         train_ds, val_ds = prepare_benchmark_datasets(
             train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir, seed=42),
             test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir, seed=42),
-            train_name="PTDB-TUG train",
-            test_name="PTDB-TUG val",
             sample_rate=16000,
             length=None,
             normalize=True,
@@ -127,8 +113,4 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
                 classifier=RidgeBenchmarkClassifier(),
                 label_key="voice_activity",
             ),
-            train_name=train_ds.dataset_name,
-            test_name=val_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )

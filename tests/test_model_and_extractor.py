@@ -34,22 +34,20 @@ def extract(model, dataset, **extract_args):
     )
 
 
-def test_extract_representations_writes_one_memmap_per_representation(tmp_path):
+def test_extract_representations_returns_one_tensor_per_representation():
     dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
     model = DummyAudioModel(representation_dim=16)
 
-    reps, metadata = extract(model, dataset, mmap_dir=tmp_path)
+    reps, metadata = extract(model, dataset)
 
     assert [r.shape[0] for r in reps] == [6, 6]
     assert [r.shape[2] for r in reps] == [32, 16]
-    assert (tmp_path / "representations_0.npy").is_file()
-    assert (tmp_path / "representations_1.npy").is_file()
     assert len(metadata) == 6
     assert metadata[0]["label"] in [0, 1]
     assert metadata[0]["rep_lengths"] == [r.shape[1] for r in reps]
 
 
-def test_extract_representations_grows_memmap_for_longer_later_batches(tmp_path):
+def test_extract_representations_pads_to_longest_sequence_across_batches():
     class VariableLengthDataset(torch.utils.data.Dataset):
         lengths = (160, 240, 480, 640)
 
@@ -64,7 +62,7 @@ def test_extract_representations_grows_memmap_for_longer_later_batches(tmp_path)
             }
 
     model = DummyAudioModel(representation_dim=16)
-    reps, metadata = extract(model, VariableLengthDataset(), mmap_dir=tmp_path)
+    reps, metadata = extract(model, VariableLengthDataset())
 
     full_lengths = [out.shape[2] for out in model(torch.randn(1, 1, 640))]
     assert reps[0].shape == (4, full_lengths[0], 32)
@@ -76,20 +74,18 @@ def test_extract_representations_grows_memmap_for_longer_later_batches(tmp_path)
 
 
 @pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
-def test_extract_representations_dtypes(tmp_path, dtype):
+def test_extract_representations_dtypes(dtype):
     dataset = DummyAudioDataset(num_samples=4, audio_length=320, num_classes=2)
     reps, _ = extract(DummyAudioModel(representation_dim=16), dataset, dtype=dtype)
     assert all(r.dtype == getattr(torch, dtype) for r in reps)
 
 
-def test_extract_representations_batch_pooling_matches_full_pooling(tmp_path):
+def test_extract_representations_batch_pooling_matches_full_pooling():
     dataset = DummyAudioDataset(num_samples=6, audio_length=320, num_classes=2)
     model = DummyAudioModel(representation_dim=16)
 
     full_reps, full_meta = extract(model, dataset)
-    pooled_reps, pooled_meta = extract(
-        model, dataset, mmap_dir=tmp_path, pooling="mean"
-    )
+    pooled_reps, pooled_meta = extract(model, dataset, pooling="mean")
 
     for full, pooled in zip(full_reps, pooled_reps, strict=True):
         assert pooled.ndim == 2

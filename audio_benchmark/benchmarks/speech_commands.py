@@ -26,8 +26,6 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
         data_dir: Root directory where Speech Commands is stored or downloaded to.
             Defaults to "./data".
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
         download: Whether to download data files if not present. Defaults to True.
 
     Raises:
@@ -40,8 +38,6 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path = "./data",
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
         download: bool = True,
     ) -> None:
         """Initialize SpeechCommandsClassificationBenchmark."""
@@ -54,8 +50,6 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
             test_dataset=SpeechCommandsDataset(
                 split="val", data_dir=data_dir, download=download
             ),
-            train_name="Speech Commands train",
-            test_name="Speech Commands val",
             sample_rate=16000,
             length=16000,
             normalize=True,
@@ -66,8 +60,4 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
             train_dataset=train_ds,
             test_dataset=val_ds,
             task=GlobalClassificationTask(classifier=RidgeBenchmarkClassifier()),
-            train_name=train_ds.dataset_name,
-            test_name=val_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )

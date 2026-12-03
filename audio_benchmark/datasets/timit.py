@@ -18,7 +18,7 @@ class TIMITDataset(Dataset):
 
     Args:
         split: Dataset split to load ('train' or 'test').
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
+        data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
 
     Raises:
         ValueError: If split is not 'train' or 'test'.

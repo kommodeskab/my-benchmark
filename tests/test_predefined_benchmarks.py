@@ -65,8 +65,6 @@ class Spec:
     key_attr: str
     key: str
     length: int | None
-    train_name: str
-    test_name: str
     ignore_label: int | None = None
 
 
@@ -80,8 +78,6 @@ SPECS = [
         "label_key",
         "label",
         16000,
-        "Speech Commands train",
-        "Speech Commands val",
     ),
     Spec(
         CREMADClassificationBenchmark,
@@ -92,8 +88,6 @@ SPECS = [
         "label_key",
         "label",
         48000,
-        "CREMA-D train",
-        "CREMA-D val",
     ),
     Spec(
         VCTKGenderClassificationBenchmark,
@@ -104,8 +98,6 @@ SPECS = [
         "label_key",
         "gender",
         48000,
-        "VCTK train",
-        "VCTK val",
     ),
     Spec(
         TIMITSpeechDurationRegressionBenchmark,
@@ -116,8 +108,6 @@ SPECS = [
         "target_key",
         "speech_duration",
         48000,
-        "TIMIT train (speech_duration)",
-        "TIMIT test (speech_duration)",
     ),
     Spec(
         TIMITPhonemeSequenceModelingBenchmark,
@@ -128,8 +118,6 @@ SPECS = [
         "target_key",
         "phonemes",
         None,
-        "TIMIT train (phonemes)",
-        "TIMIT test (phonemes)",
     ),
     Spec(
         TIMITTextSequenceModelingBenchmark,
@@ -140,8 +128,6 @@ SPECS = [
         "target_key",
         "text",
         None,
-        "TIMIT train (text)",
-        "TIMIT test (text)",
     ),
     Spec(
         PTDBPitchClassificationBenchmark,
@@ -152,8 +138,6 @@ SPECS = [
         "label_key",
         "cents_class",
         None,
-        "PTDB-TUG train",
-        "PTDB-TUG val",
         ignore_label=0,
     ),
     Spec(
@@ -165,23 +149,21 @@ SPECS = [
         "label_key",
         "voice_activity",
         None,
-        "PTDB-TUG train",
-        "PTDB-TUG val",
     ),
 ]
 IDS = [spec.benchmark.__name__ for spec in SPECS]
 CHEAP_SPECS = [spec for spec in SPECS if spec.head is RidgeBenchmarkClassifier]
 
 
-def build(spec: Spec, tmp_path, train_size=10, test_size=6, **benchmark_args):
+def build(spec: Spec, train_size=10, test_size=6, **benchmark_args):
     with patch(f"audio_benchmark.benchmarks.{spec.dataset_patch}") as dataset_cls:
         dataset_cls.side_effect = [MockDataset(train_size), MockDataset(test_size)]
-        return spec.benchmark(cache_dir=tmp_path, enable_cache=False, **benchmark_args)
+        return spec.benchmark(**benchmark_args)
 
 
 @pytest.mark.parametrize("spec", SPECS, ids=IDS)
-def test_benchmark_configuration(spec, tmp_path):
-    benchmark = build(spec, tmp_path)
+def test_benchmark_configuration(spec):
+    benchmark = build(spec)
 
     for split in (benchmark.train_dataset, benchmark.test_dataset):
         assert isinstance(split, BaseDataset)
@@ -195,21 +177,15 @@ def test_benchmark_configuration(spec, tmp_path):
     assert type(getattr(benchmark.task, spec.head_attr)) is spec.head
     assert getattr(benchmark.task, spec.key_attr) == spec.key
     assert getattr(benchmark.task, "ignore_label", None) == spec.ignore_label
-    assert benchmark.train_name == spec.train_name
-    assert benchmark.test_name == spec.test_name
 
 
 @pytest.mark.parametrize("spec", SPECS, ids=IDS)
-def test_benchmark_max_size_subsets_deterministically_and_renames_splits(
-    spec, tmp_path
-):
-    first = build(spec, tmp_path, max_size=4, seed=7)
-    second = build(spec, tmp_path, max_size=4, seed=7)
+def test_benchmark_max_size_subsets_deterministically(spec):
+    first = build(spec, max_size=4, seed=7)
+    second = build(spec, max_size=4, seed=7)
 
     assert len(first.train_dataset) == len(first.test_dataset) == 4
     assert first.train_dataset.dataset.indices == second.train_dataset.dataset.indices
-    assert first.train_name == f"{spec.train_name} (max_size=4, seed=7)"
-    assert first.test_name == f"{spec.test_name} (max_size=4, seed=7)"
 
 
 @pytest.mark.parametrize("spec", SPECS, ids=IDS)
@@ -223,8 +199,8 @@ def test_benchmark_rejects_invalid_subset_args_before_loading_data(spec):
 @pytest.mark.parametrize(
     "spec", CHEAP_SPECS, ids=[s.benchmark.__name__ for s in CHEAP_SPECS]
 )
-def test_benchmark_runs_end_to_end(spec, tmp_path):
-    benchmark = build(spec, tmp_path, train_size=12, test_size=6)
+def test_benchmark_runs_end_to_end(spec):
+    benchmark = build(spec, train_size=12, test_size=6)
     results = benchmark.run(
         model=DummyAudioModel(representation_dim=16),
         model_name="dummy",

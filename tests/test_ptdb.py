@@ -65,12 +65,12 @@ class TestPTDBTUGDataset:
         mock_ds = _create_mock_hf_ptdb_dataset(size=10)
         mock_load_dataset.return_value = mock_ds
 
-        train_ds = PTDBTUGDataset(split="train", data_dir="/custom/cache", seed=42)
-        val_ds = PTDBTUGDataset(split="val", data_dir="/custom/cache", seed=42)
+        train_ds = PTDBTUGDataset(split="train", data_dir="/custom/hf_data", seed=42)
+        val_ds = PTDBTUGDataset(split="val", data_dir="/custom/hf_data", seed=42)
 
         mock_load_dataset.assert_called_with(
             "gilkeyio/ptdb-tug",
-            cache_dir="/custom/cache",
+            cache_dir="/custom/hf_data",
             split="train",
         )
 

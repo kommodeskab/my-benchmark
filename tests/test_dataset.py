@@ -107,9 +107,8 @@ class RichMetadataDataset(Dataset):
 
 def test_base_dataset_resample_only():
     raw_ds = RichMetadataDataset(audio_length=16000, sample_rate=16000)
-    wrapped = BaseDataset(raw_ds, dataset_name="rich_ds", sample_rate=8000, length=None)
+    wrapped = BaseDataset(raw_ds, sample_rate=8000, length=None)
     assert len(wrapped) == 3
-    assert wrapped.dataset_name == "rich_ds"
 
     item = wrapped[0]
     assert item["waveform"].shape == (1, 8000)
@@ -125,9 +124,7 @@ def test_base_dataset_resample_only():
 
 def test_base_dataset_crop_waveform_and_metadata():
     raw_ds = RichMetadataDataset(audio_length=20000, sample_rate=16000)
-    wrapped = BaseDataset(
-        raw_ds, dataset_name="rich_ds", sample_rate=16000, length=16000
-    )
+    wrapped = BaseDataset(raw_ds, sample_rate=16000, length=16000)
 
     item = wrapped[0]
     assert item["waveform"].shape == (1, 16000)
@@ -141,9 +138,7 @@ def test_base_dataset_crop_waveform_and_metadata():
 
 def test_base_dataset_pad_waveform_and_metadata():
     raw_ds = RichMetadataDataset(audio_length=10000, sample_rate=16000)
-    wrapped = BaseDataset(
-        raw_ds, dataset_name="rich_ds", sample_rate=16000, length=16000
-    )
+    wrapped = BaseDataset(raw_ds, sample_rate=16000, length=16000)
 
     item = wrapped[0]
     assert item["waveform"].shape == (1, 16000)
@@ -160,7 +155,7 @@ def test_base_dataset_pad_waveform_and_metadata():
 
 def test_base_dataset_resample_and_crop():
     raw_ds = RichMetadataDataset(audio_length=24000, sample_rate=16000)
-    wrapped = BaseDataset(raw_ds, dataset_name="rich_ds", sample_rate=8000, length=4000)
+    wrapped = BaseDataset(raw_ds, sample_rate=8000, length=4000)
 
     item = wrapped[0]
     assert item["waveform"].shape == (1, 4000)
@@ -188,21 +183,21 @@ def test_base_dataset_dictionary_targets_resample_crop_pad():
 
     ds = DictTargetDataset()
     # Resample from 16000 to 8000: timestamps scaled by 0.5
-    resampled = BaseDataset(ds, dataset_name="dict_ds", sample_rate=8000, length=None)
+    resampled = BaseDataset(ds, sample_rate=8000, length=None)
     item = resampled[0]
     assert item["waveform"].shape == (1, 8000)
     assert item["metadata"]["frame_targets"] == {0: 1.0, 4000: 2.0, 6000: 3.0}
     assert item["metadata"]["frame_labels"] == {0: 0, 4000: 1, 6000: 2}
 
     # Crop to length 5000: timestamps >= 5000 are dropped
-    cropped = BaseDataset(ds, dataset_name="dict_ds", sample_rate=8000, length=5000)
+    cropped = BaseDataset(ds, sample_rate=8000, length=5000)
     item_cropped = cropped[0]
     assert item_cropped["waveform"].shape == (1, 5000)
     assert item_cropped["metadata"]["frame_targets"] == {0: 1.0, 4000: 2.0}
     assert item_cropped["metadata"]["frame_labels"] == {0: 0, 4000: 1}
 
     # Pad to length 10000: all timestamps remain
-    padded = BaseDataset(ds, dataset_name="dict_ds", sample_rate=8000, length=10000)
+    padded = BaseDataset(ds, sample_rate=8000, length=10000)
     item_padded = padded[0]
     assert item_padded["waveform"].shape == (1, 10000)
     assert item_padded["metadata"]["frame_targets"] == {0: 1.0, 4000: 2.0, 6000: 3.0}
@@ -225,7 +220,7 @@ def test_base_dataset_tensor_metadata():
             }
 
     ds = TensorFrameDataset()
-    wrapped = BaseDataset(ds, dataset_name="tensor_ds", sample_rate=16000, length=400)
+    wrapped = BaseDataset(ds, sample_rate=16000, length=400)
     with pytest.raises(InvalidDatasetError, match="must be a list or dict"):
         _ = wrapped[0]
 
@@ -233,20 +228,17 @@ def test_base_dataset_tensor_metadata():
 def test_base_dataset_validation_errors():
     ds = MetadataDataset([{"label": 0}] * 4)
 
-    with pytest.raises(ValueError, match="dataset_name must be a non-empty string"):
-        BaseDataset(ds, dataset_name="", sample_rate=16000)
-
     with pytest.raises(ValueError, match="sample_rate must be a positive integer"):
-        BaseDataset(ds, dataset_name="ds", sample_rate=-16000)
+        BaseDataset(ds, sample_rate=-16000)
 
     with pytest.raises(ValueError, match="length must be a positive integer"):
-        BaseDataset(ds, dataset_name="ds", sample_rate=16000, length=0)
+        BaseDataset(ds, sample_rate=16000, length=0)
 
     with pytest.raises(TypeError, match="normalize must be a boolean"):
-        BaseDataset(ds, dataset_name="ds", sample_rate=16000, normalize="invalid")  # type: ignore
+        BaseDataset(ds, sample_rate=16000, normalize="invalid")  # type: ignore
 
     with pytest.raises(InvalidDatasetError, match="must implement __len__"):
-        BaseDataset(object(), dataset_name="ds", sample_rate=16000)
+        BaseDataset(object(), sample_rate=16000)
 
 
 def test_base_dataset_rejects_1d_waveform():
@@ -261,9 +253,7 @@ def test_base_dataset_rejects_1d_waveform():
                 "metadata": {"label": 0},
             }
 
-    wrapped = BaseDataset(
-        OneDWaveformDataset(), dataset_name="bad_audio", sample_rate=16000
-    )
+    wrapped = BaseDataset(OneDWaveformDataset(), sample_rate=16000)
     with pytest.raises(InvalidDatasetError, match="shape \\(1, T\\)"):
         _ = wrapped[0]
 
@@ -274,9 +264,7 @@ def test_base_dataset_task_compatibility():
     from audio_benchmark.tasks.frame_regression import FrameRegressionTask
 
     dummy_ds = DummyAudioDataset(num_samples=4, audio_length=16000, sample_rate=16000)
-    wrapped = BaseDataset(
-        dummy_ds, dataset_name="dummy_wrapped", sample_rate=8000, length=8000
-    )
+    wrapped = BaseDataset(dummy_ds, sample_rate=8000, length=8000)
 
     task = FrameRegressionTask(regressor=RidgeBenchmarkRegressor())
     task.validate_dataset(wrapped)
@@ -303,14 +291,12 @@ def test_base_dataset_normalization():
 
     raw_ds = ArbitraryWaveformDataset()
 
-    item_default = BaseDataset(raw_ds, dataset_name="norm", sample_rate=16000)[0]
+    item_default = BaseDataset(raw_ds, sample_rate=16000)[0]
     assert torch.isclose(item_default["waveform"].mean(), torch.tensor(0.0), atol=1e-5)
     assert torch.isclose(item_default["waveform"].std(), torch.tensor(1.0), atol=1e-5)
 
     # Explicit normalize=False
-    wrapped_false = BaseDataset(
-        raw_ds, dataset_name="norm_false", sample_rate=16000, normalize=False
-    )
+    wrapped_false = BaseDataset(raw_ds, sample_rate=16000, normalize=False)
     item_false = wrapped_false[0]
     assert not torch.isclose(
         item_false["waveform"].mean(), torch.tensor(0.0), atol=1e-5
@@ -331,7 +317,6 @@ def test_base_dataset_normalization():
 
     wrapped_zero = BaseDataset(
         ZeroWaveformDataset(),
-        dataset_name="norm_zero",
         sample_rate=16000,
         normalize=True,
     )

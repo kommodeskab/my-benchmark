@@ -221,21 +221,19 @@ class BaseDataset(Dataset):
 
     Args:
         dataset: Underlying PyTorch-compatible dataset.
-        dataset_name: Explicit identifier name for the dataset.
         sample_rate: Target audio sampling rate in Hz.
         length: Target audio length in samples. If None, audio is resampled without padding or cropping.
         normalize: Whether to normalize audio samples to mean 0 and standard deviation 1. Defaults to True.
 
     Raises:
         TypeError: If normalize is not a boolean.
-        ValueError: If dataset_name is empty, or sample_rate/length are not positive integers.
+        ValueError: If sample_rate or length is not a positive integer.
         InvalidDatasetError: If dataset does not implement __len__ and __getitem__.
     """
 
     def __init__(
         self,
         dataset: Any,
-        dataset_name: str,
         sample_rate: int,
         length: int | None = None,
         normalize: bool = True,
@@ -245,8 +243,6 @@ class BaseDataset(Dataset):
             raise InvalidDatasetError(
                 f"Wrapped dataset must implement __len__ and __getitem__, got {type(dataset).__name__}."
             )
-        if not isinstance(dataset_name, str) or not dataset_name.strip():
-            raise ValueError("dataset_name must be a non-empty string.")
         if (
             isinstance(sample_rate, bool)
             or not isinstance(sample_rate, int)
@@ -265,7 +261,6 @@ class BaseDataset(Dataset):
             )
 
         self.dataset = dataset
-        self.dataset_name = dataset_name
         self.sample_rate = sample_rate
         self.length = length
         self.normalize = normalize

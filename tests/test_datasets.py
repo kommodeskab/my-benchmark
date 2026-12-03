@@ -95,12 +95,12 @@ class TestCREMADDataset:
         mock_ds = _create_mock_hf_cremad_dataset(size=10)
         mock_load_dataset.return_value = mock_ds
 
-        train_ds = CREMADDataset(split="train", data_dir="/custom/cache", seed=42)
-        val_ds = CREMADDataset(split="val", data_dir="/custom/cache", seed=42)
+        train_ds = CREMADDataset(split="train", data_dir="/custom/hf_data", seed=42)
+        val_ds = CREMADDataset(split="val", data_dir="/custom/hf_data", seed=42)
 
         mock_load_dataset.assert_called_with(
             "AbstractTTS/CREMA-D",
-            cache_dir="/custom/cache",
+            cache_dir="/custom/hf_data",
             split="train",
         )
 
@@ -123,7 +123,6 @@ class TestCREMADDataset:
         train_ds = CREMADDataset(split="train", seed=42)
         wrapped = BaseDataset(
             dataset=train_ds,
-            dataset_name="crema_d_train",
             sample_rate=16000,
             length=16000,
         )
@@ -220,7 +219,6 @@ class TestSpeechCommandsDataset:
         sc = SpeechCommandsDataset(split="val", data_dir=tmp_path, download=True)
         wrapped = BaseDataset(
             dataset=sc,
-            dataset_name="sc_val",
             sample_rate=16000,
         )
         assert len(wrapped) == 3
@@ -313,7 +311,6 @@ class TestVCTKDataset:
         train_ds = VCTKDataset(split="train")
         wrapped = BaseDataset(
             dataset=train_ds,
-            dataset_name="vctk_train",
             sample_rate=16000,
             length=48000,
         )

@@ -45,7 +45,7 @@ for r in results:  # one result per representation
     print(r.representation_index, r.value, r.normalized_value)
 ```
 
-Datasets are downloaded on first use (Hugging Face cache; Speech Commands goes to `./data`).
+Datasets are downloaded on first use (via Hugging Face `datasets`; Speech Commands goes to `./data`).
 
 | Benchmark | Data (train / test) | Audio | Target | Head | `value` |
 |---|---|---|---|---|---|
@@ -59,7 +59,7 @@ Datasets are downloaded on first use (Hugging Face cache; Speech Commands goes t
 | `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (random 80/20) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
 
 All audio is resampled to 16 kHz and normalized. Every benchmark takes `max_size` (cap on
-samples per split), `seed` (subset seed), `data_dir`, `cache_dir` and `enable_cache`.
+samples per split), `seed` (subset seed) and `data_dir` (download location).
 
 **Reproducibility:** the three TIMIT heads are trained with torch's global RNG. Call
 `torch.manual_seed(...)` before `run` to get repeatable numbers.
@@ -95,12 +95,8 @@ Optionally wrap it in `BaseDataset` to resample, normalize, and crop/pad to a fi
 ```python
 from audio_benchmark import BaseDataset
 
-train = BaseDataset(
-    MyDataset(train_items), dataset_name="my_train", sample_rate=16000, length=16000
-)
-test = BaseDataset(
-    MyDataset(test_items), dataset_name="my_test", sample_rate=16000, length=16000
-)
+train = BaseDataset(MyDataset(train_items), sample_rate=16000, length=16000)
+test = BaseDataset(MyDataset(test_items), sample_rate=16000, length=16000)
 ```
 
 ### 2. Task
@@ -155,8 +151,6 @@ benchmark = AudioBenchmark(
     train_dataset=train,
     test_dataset=test,
     task=GlobalClassificationTask(classifier=NearestCentroidClassifier()),
-    train_name="my_train",
-    test_name="my_test",
 )
 results = benchmark.run(model=MyEncoder(), model_name="my_encoder_v1")
 print(benchmark.task.examine_data(train, test))  # dataset stats and a trivial baseline
@@ -170,13 +164,7 @@ print(benchmark.task.examine_data(train, test))  # dataset stats and a trivial b
 - `metrics`: all metrics, including `training_time`
 - `print_summary()`: prints everything
 
-## Caching
-
-Representations are cached in `cache_dir` (default `.benchmark_cache`), keyed by
-`model_name`, split name and storage dtype. Predefined benchmarks add `max_size` and `seed`
-to the split name when `max_size` is set. If you change the model's weights, use a new
-`model_name` or pass `force_recompute=True`. Representations are stored as float16 by
-default (`run(dtype="float32")` to change). Disable caching with `enable_cache=False`.
+Representations are stored as float16 by default (`run(dtype="float32")` to change).
 
 See `examples/quickstart.py` for every task type on synthetic data.
 

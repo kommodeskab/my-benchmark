@@ -1,4 +1,4 @@
-"""Extraction of model representations into memory-mapped arrays on disk."""
+"""Extraction of model representations into temporary memory-mapped arrays."""
 
 import math
 import os
@@ -31,7 +31,7 @@ def _close_memmap(mm: np.memmap | None) -> None:
 
 
 def _cleanup_temp_file(path_to_delete: Path) -> None:
-    """Delete a temporary memory-mapped file if it still exists."""
+    """Delete a temporary file if it still exists."""
     try:
         path_to_delete.unlink(missing_ok=True)
     except OSError:
@@ -39,7 +39,7 @@ def _cleanup_temp_file(path_to_delete: Path) -> None:
 
 
 def _advise_dontneed(paths: list[Path]) -> None:
-    """Hint the OS kernel to drop freshly written memmap pages from the page cache."""
+    """Hint the OS kernel that freshly written file pages need not stay in memory."""
     if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
         return
     for target_path in paths:
@@ -103,18 +103,13 @@ def _validate_model_output(
             )
 
 
-def _create_mmap_paths(mmap_dir: str | Path | None, num_reps: int) -> list[Path]:
-    """Return one `.npy` path per representation, using temporary files if mmap_dir is None."""
-    if mmap_dir is None:
-        paths: list[Path] = []
-        for _ in range(num_reps):
-            with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:
-                paths.append(Path(tmp.name))
-        return paths
-
-    mmap_dir = Path(mmap_dir)
-    mmap_dir.mkdir(parents=True, exist_ok=True)
-    return [mmap_dir / f"representations_{i}.npy" for i in range(num_reps)]
+def _create_temp_paths(num_reps: int) -> list[Path]:
+    """Create one temporary `.npy` file per representation and return their paths."""
+    paths: list[Path] = []
+    for _ in range(num_reps):
+        with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:
+            paths.append(Path(tmp.name))
+    return paths
 
 
 def _resize_memmap(
@@ -173,15 +168,15 @@ def extract_representations(
     dataset: Dataset,
     batch_size: int = 16,
     device: str | torch.device = "auto",
-    mmap_dir: str | Path | None = None,
     show_progress: bool = True,
     dtype: str = "float16",
     pooling: str | None = None,
 ) -> tuple[list[torch.Tensor], list[dict[str, Any]]]:
     """Extract model representations for every sample of a dataset.
 
-    Representations are streamed batch by batch into memory-mapped ``.npy`` files, so the
-    dataset does not have to fit in RAM. The model must return a list of tensors of shape
+    Representations are streamed batch by batch into temporary memory-mapped ``.npy`` files,
+    so the dataset does not have to fit in RAM. The files are deleted once the returned
+    tensors are garbage collected. The model must return a list of tensors of shape
     (B, C_i, T_i); each is stored as (N, T_i, C_i), or as (N, C_i) if ``pooling`` is set.
     Sequences shorter than the longest one are zero-padded along time.
 
@@ -195,8 +190,6 @@ def extract_representations(
         dataset: Dataset returning dicts with 'waveform', 'sample_rate' and 'metadata'.
         batch_size: Batch size for inference.
         device: Device to run inference on ('auto', 'cpu', 'cuda', ...).
-        mmap_dir: Directory for the ``representations_<i>.npy`` files. If None, temporary
-            files are used and deleted once the returned tensors are garbage collected.
         show_progress: Whether to display a progress bar.
         dtype: Storage dtype: 'float16', 'float32' or 'float64'.
         pooling: Optional temporal pooling ('mean', 'max', 'first', 'last') applied per batch.
@@ -258,7 +251,7 @@ def extract_representations(
                 if feature_dims is None:
                     feature_dims = [rep.shape[2] for rep in output]
                     time_dims = [rep.shape[1] for rep in output]
-                    mmap_paths = _create_mmap_paths(mmap_dir, len(output))
+                    mmap_paths = _create_temp_paths(len(output))
                     for path, t, c in zip(mmap_paths, time_dims, feature_dims):
                         shape = (
                             (total_samples, c)
@@ -318,9 +311,8 @@ def extract_representations(
         for mm in mms:
             _close_memmap(mm)
         del mms
-        if mmap_dir is None:
-            for path in mmap_paths:
-                _cleanup_temp_file(path)
+        for path in mmap_paths:
+            _cleanup_temp_file(path)
         raise
     finally:
         model.train(prev_training_mode)
@@ -335,8 +327,7 @@ def extract_representations(
     representations: list[torch.Tensor] = []
     for path in mmap_paths:
         rep_tensor = torch.from_numpy(np.lib.format.open_memmap(path, mode="c"))
-        if mmap_dir is None:
-            weakref.finalize(rep_tensor, _cleanup_temp_file, path)
+        weakref.finalize(rep_tensor, _cleanup_temp_file, path)
         representations.append(rep_tensor)
 
     return representations, metadata_list

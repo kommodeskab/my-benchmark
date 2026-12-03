@@ -78,7 +78,7 @@ def test_normalize_metric_clips_and_supports_inverted_range():
 
 
 @pytest.mark.parametrize("task_key", list(TASK_FACTORIES))
-def test_benchmark_runs_every_task_end_to_end(tmp_path, task_key):
+def test_benchmark_runs_every_task_end_to_end(task_key):
     task = TASK_FACTORIES[task_key]()
     benchmark = AudioBenchmark(
         train_dataset=DummyAudioDataset(num_samples=8, audio_length=640, num_classes=2),
@@ -86,9 +86,6 @@ def test_benchmark_runs_every_task_end_to_end(tmp_path, task_key):
             num_samples=4, audio_length=640, num_classes=2, seed=1
         ),
         task=task,
-        train_name="dummy_train",
-        test_name="dummy_test",
-        cache_dir=tmp_path,
     )
     model = DummyAudioModel(representation_dim=16)
 
@@ -97,12 +94,7 @@ def test_benchmark_runs_every_task_end_to_end(tmp_path, task_key):
     assert [r.representation_index for r in results] == [0, 1]
     for result in results:
         assert result.task_name == task.name
-        assert result.dataset_name == "dummy_train"
         assert result.value == result.metrics[task.metric]
         assert result.normalized_value == pytest.approx(
             normalize_metric(result.value, task.m_min, task.m_max)
         )
-        assert not result.cached
-
-    rerun = benchmark.run(model=model, model_name="dummy", device="cpu")
-    assert all(r.cached for r in rerun)

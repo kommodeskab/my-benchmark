@@ -42,9 +42,6 @@ def main() -> None:
             train_dataset=train,
             test_dataset=test,
             task=task,
-            train_name="synthetic_train",
-            test_name="synthetic_test",
-            enable_cache=False,
         )
         results = benchmark.run(model=model, model_name="dummy", show_progress=False)
         for result in results:

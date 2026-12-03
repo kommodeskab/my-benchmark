@@ -121,7 +121,7 @@ X_norm = self.scaler.fit_transform(X_flat).reshape(orig_shape)
 
 - **The user must explicitly pass arguments and correctly formatted information**:
   - The library must not try to guess what the user meant.
-  - Require explicit parameter values rather than inferring them from environment, class names, or attributes (e.g., explicit `dataset_name`, explicit model instances).
+  - Require explicit parameter values rather than inferring them from environment, class names, or attributes (e.g., explicit metadata keys, explicit model instances).
 - **Check if inputs are valid, but never try to fix them**:
   - Check that dataset items have the exact expected types and shapes (e.g. waveform strictly `(1, T)` `torch.Tensor`, `sample_rate` strictly a positive `int`).
   - Do NOT reshape 1D audio to 2D automatically or convert channels; raise `InvalidDatasetError` instead.

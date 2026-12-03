@@ -33,9 +33,8 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
         max_size: Optional cap on the number of samples per split. The subset is a
             deterministic random permutation drawn with ``seed``.
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
+        data_dir: Hugging Face download directory for the raw dataset. If None, the
+            Hugging Face default is used.
 
     Raises:
         ValueError: If max_size is non-positive.
@@ -47,8 +46,6 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
     ) -> None:
         """Initialize TIMITSpeechDurationRegressionBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
@@ -56,8 +53,6 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
         train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=TIMITDataset(split="train", data_dir=data_dir),
             test_dataset=TIMITDataset(split="test", data_dir=data_dir),
-            train_name="TIMIT train (speech_duration)",
-            test_name="TIMIT test (speech_duration)",
             sample_rate=16000,
             length=48000,
             normalize=True,
@@ -71,10 +66,6 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
                 regressor=TransformerBenchmarkRegressor(),
                 target_key="speech_duration",
             ),
-            train_name=train_ds.dataset_name,
-            test_name=test_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )
 
 
@@ -96,9 +87,8 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
         max_size: Optional cap on the number of samples per split. The subset is a
             deterministic random permutation drawn with ``seed``.
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
+        data_dir: Hugging Face download directory for the raw dataset. If None, the
+            Hugging Face default is used.
 
     Raises:
         ValueError: If max_size is non-positive.
@@ -110,8 +100,6 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
     ) -> None:
         """Initialize TIMITPhonemeSequenceModelingBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
@@ -119,8 +107,6 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
         train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=TIMITDataset(split="train", data_dir=data_dir),
             test_dataset=TIMITDataset(split="test", data_dir=data_dir),
-            train_name="TIMIT train (phonemes)",
-            test_name="TIMIT test (phonemes)",
             sample_rate=16000,
             length=None,
             normalize=True,
@@ -134,10 +120,6 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
                 probe=TransformerDecoderProbe(),
                 target_key="phonemes",
             ),
-            train_name=train_ds.dataset_name,
-            test_name=test_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )
 
 
@@ -159,9 +141,8 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
         max_size: Optional cap on the number of samples per split. The subset is a
             deterministic random permutation drawn with ``seed``.
         seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
-        data_dir: Hugging Face cache directory. If None, the default Hugging Face cache is used.
-        cache_dir: Directory for caching representations. Defaults to ".benchmark_cache".
-        enable_cache: Whether to cache extracted representations. Defaults to True.
+        data_dir: Hugging Face download directory for the raw dataset. If None, the
+            Hugging Face default is used.
 
     Raises:
         ValueError: If max_size is non-positive.
@@ -173,8 +154,6 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
         max_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
-        cache_dir: str | Path = ".benchmark_cache",
-        enable_cache: bool = True,
     ) -> None:
         """Initialize TIMITTextSequenceModelingBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
@@ -182,8 +161,6 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
         train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=TIMITDataset(split="train", data_dir=data_dir),
             test_dataset=TIMITDataset(split="test", data_dir=data_dir),
-            train_name="TIMIT train (text)",
-            test_name="TIMIT test (text)",
             sample_rate=16000,
             length=None,
             normalize=True,
@@ -197,8 +174,4 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
                 probe=TransformerDecoderProbe(),
                 target_key="text",
             ),
-            train_name=train_ds.dataset_name,
-            test_name=test_ds.dataset_name,
-            cache_dir=cache_dir,
-            enable_cache=enable_cache,
         )
