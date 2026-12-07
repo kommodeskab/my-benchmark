@@ -57,6 +57,19 @@ def compute_token_error_rate(
     return ter, acc
 
 
+def split_words(tokens: Sequence[str], delimiter: str) -> list[str]:
+    """Join character tokens and split the result into words.
+
+    Args:
+        tokens: Sequence of string tokens (e.g. characters including the delimiter).
+        delimiter: String separating words in the joined tokens (e.g. a space).
+
+    Returns:
+        list[str]: Non-empty words.
+    """
+    return [word for word in "".join(tokens).split(delimiter) if word]
+
+
 class Vocabulary:
     """Mapping between raw tokens and contiguous integer IDs (sorted token order)."""
 

@@ -5,13 +5,18 @@ import torch
 from helpers import MetadataDataset
 
 from audio_benchmark import (
+    BaseSequenceProbe,
     CTCSequenceProbe,
     SequenceModelingTask,
     TransformerDecoderProbe,
     compute_token_error_rate,
 )
 from audio_benchmark.exceptions import InvalidDatasetError
-from audio_benchmark.tasks.sequence_utils import Vocabulary, levenshtein_distance
+from audio_benchmark.tasks.sequence_utils import (
+    Vocabulary,
+    levenshtein_distance,
+    split_words,
+)
 
 
 def test_levenshtein_distance():
@@ -256,3 +261,83 @@ def test_sequence_modeling_accepts_list_of_2d_tensors_and_validates_probes():
 
     with pytest.raises(ValueError, match="Length mismatch"):
         CTCSequenceProbe(epochs=1, device="cpu").fit(train_list, [[0]], vocab_size=2)
+
+
+def test_split_words_joins_characters_and_drops_empty_words():
+    assert split_words(list("ab  cd "), " ") == ["ab", "cd"]
+    assert split_words([], " ") == []
+
+
+class _FixedPredictionProbe(BaseSequenceProbe):
+    def __init__(self, predictions):
+        self.predictions = predictions
+
+    def fit(self, X, y, vocab_size):
+        pass
+
+    def predict(self, X):
+        return self.predictions
+
+
+def test_word_error_rate_is_reported_next_to_character_error_rate():
+    # Vocabulary (sorted): " "=0, a=1, b=2, c=3, d=4, x=5. Prediction "ab cx" for "ab cd".
+    task = SequenceModelingTask(
+        probe=_FixedPredictionProbe([[1, 2, 0, 3, 5]]),
+        target_key="characters",
+        word_delimiter=" ",
+    )
+    train_meta = [{"characters": list("ab cx")}]
+    test_meta = [{"characters": list("ab cd")}]
+
+    res = task.evaluate(
+        torch.randn(1, 4, 8), train_meta, torch.randn(1, 4, 8), test_meta
+    )
+
+    assert res["token_error_rate"] == pytest.approx(1 / 5)
+    assert res["word_error_rate"] == pytest.approx(1 / 2)
+
+
+def test_word_error_rate_absent_without_delimiter_and_invalid_delimiter_raises():
+    probe = _FixedPredictionProbe([[0]])
+    task = SequenceModelingTask(probe=probe, target_key="characters")
+    meta = [{"characters": ["a"]}]
+    res = task.evaluate(torch.randn(1, 4, 8), meta, torch.randn(1, 4, 8), meta)
+    assert "word_error_rate" not in res
+
+    with pytest.raises(ValueError, match="word_delimiter must be a non-empty string"):
+        SequenceModelingTask(probe=probe, word_delimiter="")
+
+
+def _fit_decoder_probe(seed: int) -> TransformerDecoderProbe:
+    reps = [
+        torch.randn(6, 8, generator=torch.Generator().manual_seed(i)) for i in range(4)
+    ]
+    targets = [[0, 1, 2], [2, 1], [0, 0, 1], [1, 2, 0]]
+    probe = TransformerDecoderProbe(
+        d_model=8,
+        nhead=2,
+        num_layers=1,
+        dim_feedforward=16,
+        epochs=2,
+        batch_size=2,
+        seed=seed,
+        device="cpu",
+        show_progress=False,
+    )
+    return probe.fit(reps, targets, vocab_size=3)
+
+
+def test_transformer_decoder_probe_fit_is_seeded():
+    first, same_seed, other_seed = (
+        _fit_decoder_probe(0),
+        _fit_decoder_probe(0),
+        _fit_decoder_probe(1),
+    )
+    params = lambda p: list(p.model.parameters())
+    assert all(torch.equal(a, b) for a, b in zip(params(first), params(same_seed)))
+    assert not all(torch.equal(a, b) for a, b in zip(params(first), params(other_seed)))
+
+
+def test_transformer_decoder_probe_rejects_non_integer_seed():
+    with pytest.raises(TypeError, match="seed must be an integer"):
+        TransformerDecoderProbe(seed=1.0)

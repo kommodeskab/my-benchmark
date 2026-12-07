@@ -295,7 +295,7 @@ class _TorchTransformerDecoder(nn.Module):
         tgt_mask = nn.Transformer.generate_square_subsequent_mask(
             tgt.size(1), device=tgt.device, dtype=torch.bool
         )
-        proj_memory = self.memory_proj(memory)
+        proj_memory = self.pos_encoder(self.memory_proj(memory))
         tgt_embed = self.pos_encoder(
             self.token_embedding(tgt) * math.sqrt(self.d_model)
         )
@@ -384,8 +384,10 @@ def _collate_transformer_batch(
 class TransformerDecoderProbe(BaseSequenceProbe):
     """Autoregressive Transformer decoder probe that cross-attends to the representations.
 
-    Trained with teacher forcing and decoded greedily. Weight initialization, dropout
-    and batch shuffling use the global torch RNG.
+    Trained with teacher forcing and decoded greedily. Sinusoidal positional encodings are
+    added to both the representation sequence and the target embeddings. ``fit`` seeds
+    the global torch RNG with ``seed`` (weight initialization, dropout and batch
+    shuffling), so repeated fits on the same data give the same probe.
     """
 
     def __init__(
@@ -398,6 +400,7 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         epochs: int = 25,
         batch_size: int = 16,
         lr: float = 1e-3,
+        seed: int = 42,
         device: str | torch.device = "auto",
         show_progress: bool = True,
     ):
@@ -412,12 +415,16 @@ class TransformerDecoderProbe(BaseSequenceProbe):
             epochs: Number of training epochs.
             batch_size: Batch size for training and prediction.
             lr: Adam learning rate.
+            seed: Seed for the global torch RNG, set at the start of ``fit``.
             device: Device to train on ('auto', 'cpu', 'cuda', ...).
             show_progress: Whether to show a progress bar during training.
 
         Raises:
             ValueError: If d_model is not divisible by nhead.
+            TypeError: If seed is not an integer.
         """
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError(f"seed must be an integer, got {seed!r}")
         if d_model % nhead != 0:
             raise ValueError(
                 f"d_model ({d_model}) must be divisible by nhead ({nhead})."
@@ -430,6 +437,7 @@ class TransformerDecoderProbe(BaseSequenceProbe):
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
+        self.seed = seed
         self.device = resolve_device(device)
         self.show_progress = show_progress
         self.model: _TorchTransformerDecoder | None = None
@@ -460,6 +468,7 @@ class TransformerDecoderProbe(BaseSequenceProbe):
             raise ValueError(
                 f"Length mismatch: {len(X)} representations vs {len(targets)} target sequences."
             )
+        torch.manual_seed(self.seed)
         in_dim = X[0].shape[-1]
         self.model = _TorchTransformerDecoder(
             in_dim=in_dim,

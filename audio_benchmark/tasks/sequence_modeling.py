@@ -11,14 +11,20 @@ from audio_benchmark.dataset import parse_dataset_item, validate_dataset
 from audio_benchmark.exceptions import InvalidDatasetError, TaskError
 from audio_benchmark.tasks.base import BaseTask, normalize_metric
 from audio_benchmark.tasks.sequence_models import BaseSequenceProbe
-from audio_benchmark.tasks.sequence_utils import Vocabulary, compute_token_error_rate
+from audio_benchmark.tasks.sequence_utils import (
+    Vocabulary,
+    compute_token_error_rate,
+    split_words,
+)
 
 
 class SequenceModelingTask(BaseTask):
     """Predict a variable-length token sequence (e.g. phonemes or words) per audio clip.
 
     A sequence probe (e.g. `CTCSequenceProbe` or `TransformerDecoderProbe`) is trained
-    on the full, unpooled representation sequences.
+    on the full, unpooled representation sequences. The main metric is the token error
+    rate. If ``word_delimiter`` is given, the tokens are characters and the word error
+    rate is reported in addition.
     """
 
     metric = "token_error_rate"
@@ -30,6 +36,7 @@ class SequenceModelingTask(BaseTask):
         probe: BaseSequenceProbe,
         name: str = "sequence_modeling",
         target_key: str = "tokens",
+        word_delimiter: str | None = None,
     ):
         """Initialize the SequenceModelingTask.
 
@@ -37,17 +44,28 @@ class SequenceModelingTask(BaseTask):
             probe: Downstream sequence probe.
             name: Identifier of the task.
             target_key: Metadata key holding the list of target tokens.
+            word_delimiter: If set, the tokens are strings (e.g. characters) that join
+                into text in which this delimiter (e.g. " ") separates words, and the
+                word error rate is reported in addition to the token error rate.
 
         Raises:
             TypeError: If probe is not an instance of BaseSequenceProbe.
+            ValueError: If word_delimiter is not None and not a non-empty string.
         """
         super().__init__(name=name)
         if not isinstance(probe, BaseSequenceProbe):
             raise TypeError(
                 f"probe must be an instance of BaseSequenceProbe, got {type(probe).__name__}."
             )
+        if word_delimiter is not None and (
+            not isinstance(word_delimiter, str) or word_delimiter == ""
+        ):
+            raise ValueError(
+                f"word_delimiter must be a non-empty string or None, got {word_delimiter!r}."
+            )
         self.probe = probe
         self.target_key = target_key
+        self.word_delimiter = word_delimiter
 
     def validate_dataset(self, dataset: Dataset) -> None:
         """Check that dataset items contain a non-empty list of target tokens.
@@ -127,7 +145,8 @@ class SequenceModelingTask(BaseTask):
             test_metadata: Metadata dict for each test clip.
 
         Returns:
-            dict[str, Any]: Token error rate, sequence accuracy and related metrics.
+            dict[str, Any]: Token error rate, word error rate (only if ``word_delimiter``
+                is set), sequence accuracy and related metrics.
 
         Raises:
             TaskError: If inputs are inconsistent or the vocabulary is empty.
@@ -155,11 +174,18 @@ class SequenceModelingTask(BaseTask):
         pred_tokens = [vocab.decode(ids) for ids in pred_id_sequences]
 
         ter, seq_acc = compute_token_error_rate(raw_test_targets, pred_tokens)
+        word_metrics: dict[str, Any] = {}
+        if self.word_delimiter is not None:
+            word_metrics["word_error_rate"], _ = compute_token_error_rate(
+                [split_words(seq, self.word_delimiter) for seq in raw_test_targets],
+                [split_words(seq, self.word_delimiter) for seq in pred_tokens],
+            )
 
         return {
             "task": self.name,
             "probe": type(self.probe).__name__,
             "token_error_rate": ter,
+            **word_metrics,
             "sequence_accuracy": seq_acc,
             "value": ter,
             "normalized_value": normalize_metric(ter, self.m_min, self.m_max),
