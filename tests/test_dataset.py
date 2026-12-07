@@ -1,14 +1,19 @@
 """Tests for dataset validation and utilities."""
 
+from collections import Counter
+
 import pytest
 import torch
 from helpers import MetadataDataset
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Subset
 
 from audio_benchmark.dataset import (
     BaseDataset,
     collate_audio_batch,
+    deterministic_random_subset,
+    get_metadata,
     parse_dataset_item,
+    stratified_subset,
     validate_dataset,
 )
 from audio_benchmark.exceptions import InvalidDatasetError
@@ -323,3 +328,138 @@ def test_base_dataset_normalization():
     item_zero = wrapped_zero[0]
     assert not torch.isnan(item_zero["waveform"]).any()
     assert torch.all(item_zero["waveform"] == 0.0)
+
+
+class TestGetMetadata:
+    class StoredMetadataDataset(MetadataDataset):
+        def __init__(self, metadata):
+            super().__init__(metadata)
+            self.metadata = metadata
+            self.loaded = 0
+
+        def __getitem__(self, idx):
+            self.loaded += 1
+            return super().__getitem__(idx)
+
+    def test_uses_stored_metadata_through_wrappers_without_loading_items(self):
+        stored = [{"label": i} for i in range(10)]
+        raw = self.StoredMetadataDataset(stored)
+        subset = Subset(raw, [3, 1, 7])
+
+        assert get_metadata(raw) is stored
+        assert get_metadata(BaseDataset(subset, sample_rate=16000)) == [
+            {"label": 3},
+            {"label": 1},
+            {"label": 7},
+        ]
+        assert raw.loaded == 0
+
+    def test_nested_base_dataset_with_frame_metadata_loads_items(self):
+        raw = self.StoredMetadataDataset([{"frame_labels": [0, 1, 0]}] * 2)
+        nested = Subset(BaseDataset(raw, sample_rate=16000, length=100), [0, 1])
+
+        assert get_metadata(nested)[0]["audio_length"] == 100
+        assert raw.loaded == 2
+
+    def test_falls_back_to_loading_items(self):
+        dataset = MetadataDataset([{"label": 0}, {"label": 1}])
+        assert get_metadata(dataset) == [{"label": 0}, {"label": 1}]
+
+    def test_base_dataset_with_frame_metadata_loads_items(self):
+        stored = [{"frame_labels": [0, 1, 0]}] * 2
+        raw = self.StoredMetadataDataset(stored)
+        wrapped = BaseDataset(raw, sample_rate=16000, length=100)
+
+        metadata = get_metadata(wrapped)
+
+        assert raw.loaded == 2
+        assert metadata[0]["audio_length"] == 100
+
+
+def _proportions(labels, indices):
+    counts = Counter(label for i in indices for label in labels[i])
+    total = sum(counts.values())
+    return {c: n / total for c, n in counts.items()}
+
+
+class TestStratifiedSubset:
+    GLOBAL_LABELS = [["a"]] * 60 + [["b"]] * 30 + [["c"]] * 10
+
+    def test_global_labels_preserve_class_distribution(self):
+        subset = stratified_subset(list(range(100)), self.GLOBAL_LABELS, max_size=20)
+
+        counts = Counter(self.GLOBAL_LABELS[i][0] for i in subset.indices)
+        assert counts == {"a": 12, "b": 6, "c": 2}
+
+    def test_frame_labels_match_full_class_distribution(self):
+        generator = torch.Generator().manual_seed(0)
+        weights = torch.tensor([0.6, 0.3, 0.1])
+        labels = [
+            torch.multinomial(weights, 40, True, generator=generator).tolist()
+            for _ in range(200)
+        ]
+        full = _proportions(labels, range(200))
+
+        subset = stratified_subset(list(range(200)), labels, max_size=20, seed=0)
+
+        chosen = _proportions(labels, subset.indices)
+        assert len(subset) == len(set(subset.indices)) == 20
+        assert sum(abs(chosen[c] - full[c]) for c in full) / 2 < 0.02
+
+    def test_global_labels_keep_every_class_from_num_classes_upwards(self):
+        labels = [[c] for c in range(35) for _ in range(10 + 30 * (c == 0))]
+        data = list(range(len(labels)))
+
+        at_limit = stratified_subset(data, labels, max_size=35)
+        assert sorted(labels[i][0] for i in at_limit.indices) == list(range(35))
+        with pytest.raises(ValueError, match="too small to keep every class"):
+            stratified_subset(data, labels, max_size=34)
+
+    def test_rare_classes_get_one_sample_rest_proportional(self):
+        labels = [["a"]] * 90 + [["b"]] * 9 + [["c"]]
+        subset = stratified_subset(list(range(100)), labels, max_size=10)
+        assert Counter(labels[i][0] for i in subset.indices) == {"a": 8, "b": 1, "c": 1}
+
+    def test_frame_labels_cover_a_rare_class_when_a_cover_fits(self):
+        labels = [[0] * 10 + [1] * 5 for _ in range(50)]
+        labels[7] = labels[7] + [2]
+        subset = stratified_subset(list(range(50)), labels, max_size=3, seed=0)
+        assert 7 in subset.indices
+
+    def test_frame_labels_raise_when_no_cover_fits(self):
+        labels = [[9] for _ in range(50)]
+        labels[3], labels[7], labels[11] = [0], [1], [2]
+        with pytest.raises(ValueError, match="too small to keep every class"):
+            stratified_subset(list(range(50)), labels, max_size=2, seed=0)
+
+    def test_is_deterministic_per_seed(self):
+        data = list(range(100))
+        first = stratified_subset(data, self.GLOBAL_LABELS, max_size=20, seed=1)
+        assert (
+            first.indices == stratified_subset(data, self.GLOBAL_LABELS, 20, 1).indices
+        )
+        assert (
+            first.indices != stratified_subset(data, self.GLOBAL_LABELS, 20, 2).indices
+        )
+
+    def test_returns_dataset_unchanged_when_not_smaller(self):
+        data = list(range(100))
+        assert stratified_subset(data, self.GLOBAL_LABELS, max_size=None) is data
+        assert stratified_subset(data, self.GLOBAL_LABELS, max_size=100) is data
+
+    def test_rejects_label_length_mismatch_and_empty_labels(self):
+        with pytest.raises(ValueError, match="one entry per dataset item"):
+            stratified_subset(list(range(100)), [["a"]], max_size=10)
+        with pytest.raises(ValueError, match="contain no class labels"):
+            stratified_subset(list(range(4)), [[], [], [], []], max_size=2)
+
+
+def test_deterministic_random_subset():
+    data = list(range(50))
+
+    first = deterministic_random_subset(data, max_size=10, seed=3)
+    assert first.indices == deterministic_random_subset(data, 10, 3).indices
+    assert first.indices != deterministic_random_subset(data, 10, 4).indices
+    assert len(set(first.indices)) == 10
+    assert deterministic_random_subset(data, max_size=None) is data
+    assert deterministic_random_subset(data, max_size=50) is data

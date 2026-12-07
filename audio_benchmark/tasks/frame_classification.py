@@ -150,7 +150,8 @@ class FrameClassificationTask(BaseTask):
 
         Raises:
             TaskError: If inputs are inconsistent, no frames remain after filtering,
-                or fewer than 2 classes exist.
+                fewer than 2 classes exist, or train and test do not contain the same
+                classes.
         """
         X_train, train_labels = self._prepare_split(
             train_representations, train_metadata, "train"

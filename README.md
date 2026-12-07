@@ -45,21 +45,27 @@ for r in results:  # one result per representation
     print(r.representation_index, r.value, r.normalized_value)
 ```
 
-Datasets are downloaded on first use (via Hugging Face `datasets`; Speech Commands goes to `./data`).
+Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechCommands`, `Andemand11/CREMA-D`, `Andemand11/VCTK`, `Andemand11/TIMIT`, `Andemand11/PTDB-TUG`), all stored at 16 kHz with only the metadata the benchmarks use. Labels are read from stored columns, so stratified subsetting and `examine_data` do not decode audio.
 
 | Benchmark | Data (train / test) | Audio | Target | Head | `value` |
 |---|---|---|---|---|---|
 | `SpeechCommandsClassificationBenchmark` | Speech Commands (train / val) | 1 s | 35 words | Ridge | accuracy |
-| `CREMADClassificationBenchmark` | CREMA-D (random 80/20) | 3 s | 6 emotions | Ridge | accuracy |
+| `CREMADClassificationBenchmark` | CREMA-D (actor-independent ~80/20) | 3 s | 6 emotions | Ridge | accuracy |
 | `VCTKGenderClassificationBenchmark` | VCTK (train / validation) | 3 s | gender | Ridge | accuracy |
 | `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train / test) | 3 s | speech duration | Transformer | R² |
 | `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train / test) | full | phoneme sequence | Transformer decoder | token error rate |
 | `TIMITTextSequenceModelingBenchmark` | TIMIT (train / test) | full | word sequence | Transformer decoder | token error rate |
-| `PTDBPitchClassificationBenchmark` | PTDB-TUG (random 80/20) | full | pitch bin per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
+| `PTDBPitchClassificationBenchmark` | PTDB-TUG (random 80/20) | full | one of 12 equal-frequency pitch bins per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
 | `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (random 80/20) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
 
-All audio is resampled to 16 kHz and normalized. Every benchmark takes `max_size` (cap on
-samples per split), `seed` (subset seed) and `data_dir` (download location).
+All audio is resampled to 16 kHz and normalized. Every benchmark takes `limit_train_size` and
+`limit_test_size` (optional caps on the number of train / test samples; `None` keeps the full split,
+so you can e.g. train on a small subset and still evaluate on the full test set), `seed` (subset
+seed, default 42) and `data_dir` (download location). All classification benchmarks (global and
+frame-wise) draw class-stratified subsets: every class occurs at least once and the class distribution follows
+the full split (a limit too small to cover every class raises an error). The TIMIT benchmarks draw uniform
+random subsets. Classification tasks raise a `TaskError` unless the train and test labels contain exactly the same
+classes.
 
 **Reproducibility:** the three TIMIT heads are trained with torch's global RNG. Call
 `torch.manual_seed(...)` before `run` to get repeatable numbers.

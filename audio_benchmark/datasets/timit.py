@@ -1,5 +1,6 @@
 """TIMIT dataset implementation for audio benchmark."""
 
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +20,10 @@ class TIMITDataset(Dataset):
     Args:
         split: Dataset split to load ('train' or 'test').
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
+
+    Attributes:
+        metadata: Metadata dict of every sample, read from stored columns without
+            decoding audio.
 
     Raises:
         ValueError: If split is not 'train' or 'test'.
@@ -66,12 +71,28 @@ class TIMITDataset(Dataset):
             sample["audio"]["array"], dtype=torch.float32
         ).unsqueeze(0)
         sample_rate = int(sample["audio"]["sampling_rate"])
+        return {
+            "waveform": waveform,
+            "sample_rate": sample_rate,
+            "metadata": self._build_metadata(sample, sample_rate),
+        }
 
+    @cached_property
+    def metadata(self) -> list[dict[str, Any]]:
+        """Metadata dict of every sample, read without decoding audio."""
+        sample_rate = self.dataset.features["audio"].sampling_rate
+        columns = self.dataset.select_columns(
+            ["dialect_region", "speaker_id", "words", "phonemes"]
+        )
+        return [self._build_metadata(row, sample_rate) for row in columns]
+
+    @staticmethod
+    def _build_metadata(sample: dict[str, Any], sample_rate: int) -> dict[str, Any]:
+        """Build the metadata dict of a raw sample; word timings are in samples."""
         words = sample["words"]
         speech_start = float(words["start"][0]) / sample_rate
         speech_end = float(words["end"][-1]) / sample_rate
-
-        metadata = {
+        return {
             "dialect_region": sample["dialect_region"],
             "speaker_id": sample["speaker_id"],
             "text": words["text"],
@@ -79,10 +100,4 @@ class TIMITDataset(Dataset):
             "speech_start": speech_start,
             "speech_end": speech_end,
             "speech_duration": speech_end - speech_start,
-        }
-
-        return {
-            "waveform": waveform,
-            "sample_rate": sample_rate,
-            "metadata": metadata,
         }

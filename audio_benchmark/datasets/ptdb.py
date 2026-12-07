@@ -1,17 +1,16 @@
 """PTDB-TUG dataset implementation for pitch tracking and VAD benchmarks."""
 
-import math
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
 import torch
 from datasets import load_dataset
-from torch.utils.data import Dataset, random_split
+from torch.utils.data import Dataset
 
-# Approximate f0 range of human speech, used for clamping and cents binning.
-F0_MIN_HZ = 55.0
+# Upper f0 bound; f0 values are clamped to it.
 F0_MAX_HZ = 550.0
-# Hop between consecutive f0/voicing annotation frames.
+# Hop between consecutive annotation frames.
 FRAME_STRIDE_MS = 10.0
 # Unvoiced frames kept on each side of the voiced region when trimming a clip.
 VOICED_PADDING_FRAMES = 10
@@ -20,52 +19,51 @@ VOICED_PADDING_FRAMES = 10
 class PTDBTUGDataset(Dataset):
     """PTDB-TUG audio dataset for pitch tracking and voice activity benchmarks.
 
-    Loads the PTDB-TUG dataset from Hugging Face ("gilkeyio/ptdb-tug") and provides
-    deterministic 80/20 train and validation splits of its single "train" split.
+    Loads the 16 kHz re-hosted PTDB-TUG dataset from Hugging Face ("Andemand11/PTDB-TUG")
+    with fixed train (80%) and validation (20%) splits. The splits are random by
+    utterance, so speakers occur in both.
 
     Each clip is trimmed to its voiced region plus ``VOICED_PADDING_FRAMES`` frames on
-    each side. Targets are given per 10 ms annotation frame: voice activity (0/1), f0 in
-    Hz, pitch in cents above 55 Hz (-inf when unvoiced), and a pitch class (0 = unvoiced,
-    1..num_bins = equal-width cents bins over 55-550 Hz).
+    each side. Targets are stored on the Hub per 10 ms annotation frame: voice activity
+    (0/1), f0 in Hz, pitch ``cents = 1200 * log2(f0 / 55 Hz)`` with f0 clamped to
+    55-550 Hz (-inf when unvoiced), and a pitch class (0 = unvoiced, 1..12 = equal-frequency
+    pitch bins whose edges are quantiles of the voiced cents of the full train split).
 
     Args:
         split: Dataset split to load ('train' or 'val').
-        num_bins: Number of voiced pitch bins for cents-based classification. Defaults to 10.
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
-        seed: Random seed used for deterministic 80/20 train/val split. Defaults to 42.
+
+    Attributes:
+        metadata: Metadata dict of every sample, read from stored columns without
+            decoding audio.
 
     Raises:
-        ValueError: If split is not 'train' or 'val', or if num_bins is not positive.
+        ValueError: If split is not 'train' or 'val'.
     """
 
     def __init__(
         self,
         split: Literal["train", "val"],
-        num_bins: int = 10,
         data_dir: str | Path | None = None,
-        seed: int = 42,
     ) -> None:
         """Initialize PTDBTUGDataset."""
         if split not in ("train", "val"):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
-        if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins <= 0:
-            raise ValueError(f"num_bins must be a positive integer, got {num_bins!r}")
 
         super().__init__()
-        self.num_bins = num_bins
-        max_cents = 1200.0 * math.log2(F0_MAX_HZ / F0_MIN_HZ)
-        self.bin_width = max_cents / float(num_bins)
-
-        full_dataset = load_dataset(
-            "gilkeyio/ptdb-tug",
+        self.dataset = load_dataset(
+            "Andemand11/PTDB-TUG",
+            split=split,
             cache_dir=None if data_dir is None else str(data_dir),
-            split="train",
         )
 
-        generator = torch.Generator().manual_seed(seed)
-        trainset, valset = random_split(full_dataset, [0.8, 0.2], generator=generator)
-
-        self.dataset = trainset if split == "train" else valset
+    @cached_property
+    def metadata(self) -> list[dict[str, Any]]:
+        """Metadata dict of every sample, read without decoding audio."""
+        columns = self.dataset.select_columns(
+            ["f0_hz", "voicing", "cents", "cents_class"]
+        )
+        return [self._frame_targets(row)[2] for row in columns]
 
     def __len__(self) -> int:
         """Return the number of samples in the split.
@@ -86,18 +84,38 @@ class PTDBTUGDataset(Dataset):
                 - "waveform": torch.Tensor of shape (1, T).
                 - "sample_rate": Audio sample rate as int.
                 - "metadata": Metadata dictionary with keys 'f0_values',
-                  'voice_activity', 'cents', 'cents_class', and 'audio_length'.
+                  'voice_activity', 'cents', and 'cents_class'.
         """
         item = self.dataset[idx]
         waveform = torch.as_tensor(
-            item["mic_audio"]["array"], dtype=torch.float32
+            item["audio"]["array"], dtype=torch.float32
         ).unsqueeze(0)
-        sample_rate = int(item["mic_audio"]["sampling_rate"])
-        f0_data = torch.as_tensor(item["f0_data"], dtype=torch.float32)
+        sample_rate = int(item["audio"]["sampling_rate"])
+        start_index, end_index, metadata = self._frame_targets(item)
 
-        voice_activity = f0_data[:, 1]
-        f0_values = torch.clamp(f0_data[:, 0], min=0.0, max=F0_MAX_HZ)
+        stride_samples = int(FRAME_STRIDE_MS / 1000.0 * sample_rate)
+        start_sample = start_index * stride_samples
+        end_sample = min(waveform.shape[-1], (end_index + 1) * stride_samples)
 
+        return {
+            "waveform": waveform[:, start_sample:end_sample],
+            "sample_rate": sample_rate,
+            "metadata": metadata,
+        }
+
+    @staticmethod
+    def _frame_targets(row: dict[str, Any]) -> tuple[int, int, dict[str, Any]]:
+        """Trim the stored frame targets of a clip to its voiced region.
+
+        Args:
+            row: Raw row with the per-frame columns 'f0_hz', 'voicing', 'cents' and
+                'cents_class'.
+
+        Returns:
+            tuple[int, int, dict[str, Any]]: First and last kept frame index, and the
+                metadata of the kept frames.
+        """
+        voice_activity = torch.as_tensor(row["voicing"], dtype=torch.float32)
         non_zero_indices = torch.nonzero(voice_activity, as_tuple=False).flatten()
         if len(non_zero_indices) == 0:
             start_index = 0
@@ -111,41 +129,14 @@ class PTDBTUGDataset(Dataset):
                 len(voice_activity) - 1,
             )
 
-        stride_samples = int(FRAME_STRIDE_MS / 1000.0 * sample_rate)
-        start_sample = start_index * stride_samples
-        end_sample = min(waveform.shape[-1], (end_index + 1) * stride_samples)
-
-        waveform = waveform[:, start_sample:end_sample]
-        voice_activity = voice_activity[start_index : end_index + 1]
-        f0_values = f0_values[start_index : end_index + 1]
-
-        is_voiced = voice_activity > 0.0
-        f0_voiced = torch.clamp(f0_values, min=F0_MIN_HZ, max=F0_MAX_HZ)
-        cents_voiced = 1200.0 * torch.log2(f0_voiced / F0_MIN_HZ)
-
-        cents = torch.where(
-            is_voiced, cents_voiced, torch.full_like(f0_values, float("-inf"))
+        kept = slice(start_index, end_index + 1)
+        f0_values = torch.clamp(
+            torch.as_tensor(row["f0_hz"], dtype=torch.float32), min=0.0, max=F0_MAX_HZ
         )
-        voiced_bins = (
-            torch.clamp(
-                (cents_voiced / self.bin_width).long(),
-                min=0,
-                max=self.num_bins - 1,
-            )
-            + 1
-        )
-        cents_class = torch.where(is_voiced, voiced_bins, torch.zeros_like(voiced_bins))
-
         metadata = {
-            "f0_values": f0_values,
-            "voice_activity": voice_activity,
-            "cents": cents,
-            "cents_class": cents_class,
-            "audio_length": waveform.shape[-1],
+            "f0_values": f0_values[kept],
+            "voice_activity": voice_activity[kept],
+            "cents": torch.as_tensor(row["cents"], dtype=torch.float32)[kept],
+            "cents_class": torch.as_tensor(row["cents_class"], dtype=torch.long)[kept],
         }
-
-        return {
-            "waveform": waveform,
-            "sample_rate": sample_rate,
-            "metadata": metadata,
-        }
+        return start_index, end_index, metadata

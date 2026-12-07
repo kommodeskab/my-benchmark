@@ -1,5 +1,6 @@
 """Configuration and subsetting tests for the predefined benchmarks (datasets are mocked)."""
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
@@ -27,6 +28,7 @@ from audio_benchmark import (
     TransformerDecoderProbe,
     VCTKGenderClassificationBenchmark,
 )
+from audio_benchmark.dataset import get_metadata
 
 
 class MockDataset(Dataset):
@@ -34,6 +36,18 @@ class MockDataset(Dataset):
 
     def __init__(self, size: int):
         self.size = size
+
+    @property
+    def metadata(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "label": i % 3,
+                "gender": ["F", "M"][i % 2],
+                "cents_class": torch.tensor([(i + f) % 4 for f in range(20)]),
+                "voice_activity": torch.tensor([float((i + f) % 2) for f in range(20)]),
+            }
+            for i in range(self.size)
+        ]
 
     def __len__(self) -> int:
         return self.size
@@ -180,18 +194,23 @@ def test_benchmark_configuration(spec):
 
 
 @pytest.mark.parametrize("spec", SPECS, ids=IDS)
-def test_benchmark_max_size_subsets_deterministically(spec):
-    first = build(spec, max_size=4, seed=7)
-    second = build(spec, max_size=4, seed=7)
+def test_benchmark_size_limits_are_independent_and_deterministic(spec):
+    first = build(spec, limit_train_size=4, limit_test_size=3, seed=7)
+    second = build(spec, limit_train_size=4, limit_test_size=3, seed=7)
+    train_only = build(spec, limit_train_size=4)
 
-    assert len(first.train_dataset) == len(first.test_dataset) == 4
+    assert (len(first.train_dataset), len(first.test_dataset)) == (4, 3)
     assert first.train_dataset.dataset.indices == second.train_dataset.dataset.indices
+    assert first.test_dataset.dataset.indices == second.test_dataset.dataset.indices
+    assert (len(train_only.train_dataset), len(train_only.test_dataset)) == (4, 6)
 
 
 @pytest.mark.parametrize("spec", SPECS, ids=IDS)
 def test_benchmark_rejects_invalid_subset_args_before_loading_data(spec):
-    with pytest.raises(ValueError, match="max_size must be a positive integer"):
-        spec.benchmark(max_size=0)
+    with pytest.raises(ValueError, match="limit_train_size must be a positive integer"):
+        spec.benchmark(limit_train_size=0)
+    with pytest.raises(ValueError, match="limit_test_size must be a positive integer"):
+        spec.benchmark(limit_test_size=0)
     with pytest.raises(TypeError, match="seed must be an integer"):
         spec.benchmark(seed="42")
 
@@ -210,3 +229,38 @@ def test_benchmark_runs_end_to_end(spec):
     )
     assert [r.representation_index for r in results] == [0, 1]
     assert all(0.0 <= r.value <= 1.0 for r in results)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [s for s in SPECS if s.key in ("label", "gender")],
+    ids=lambda s: s.benchmark.__name__,
+)
+def test_classification_benchmarks_subset_is_stratified(spec):
+    benchmark = build(spec, train_size=30, test_size=30, limit_train_size=9, seed=1)
+
+    labels = [m[spec.key] for m in get_metadata(benchmark.train_dataset)]
+    counts = Counter(labels)
+    assert len(labels) == 9
+    assert max(counts.values()) - min(counts.values()) <= 1
+
+
+def test_ptdb_frame_labels():
+    from audio_benchmark.benchmarks.ptdb import (
+        _pitch_class_labels,
+        _voice_activity_labels,
+    )
+
+    metadata = [
+        {
+            "cents_class": torch.tensor([0, 3, 3, 12, 0]),
+            "voice_activity": torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0]),
+        },
+        {
+            "cents_class": torch.tensor([1, 1, 1]),
+            "voice_activity": torch.tensor([1.0, 1.0, 1.0]),
+        },
+    ]
+
+    assert _pitch_class_labels(metadata) == [[3, 3, 12], [1, 1, 1]]
+    assert _voice_activity_labels(metadata) == [[0, 1, 1, 1, 0], [1, 1, 1]]

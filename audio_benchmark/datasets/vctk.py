@@ -1,5 +1,6 @@
 """VCTK dataset implementation for audio benchmark."""
 
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,15 +10,19 @@ from torch.utils.data import Dataset
 
 
 class VCTKDataset(Dataset):
-    """VCTK corpus audio dataset for speaker and speech benchmarking.
+    """VCTK corpus audio dataset for speaker gender benchmarking.
 
-    Loads the VCTK dataset from Hugging Face ("badayvedat/VCTK") with accent,
-    age, gender, and transcription text metadata. The 'val' split is the Hugging Face
-    "validation" split.
+    Loads the 16 kHz re-hosted VCTK dataset from Hugging Face ("Andemand11/VCTK"), whose
+    train and validation splits have disjoint speakers. The label is the speaker gender
+    ('F' or 'M').
 
     Args:
         split: Dataset split to load ('train' or 'val').
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
+
+    Attributes:
+        metadata: Metadata dict of every sample, read from stored columns without
+            decoding audio.
 
     Raises:
         ValueError: If split is not 'train' or 'val'.
@@ -34,10 +39,16 @@ class VCTKDataset(Dataset):
 
         super().__init__()
         self.dataset = load_dataset(
-            "badayvedat/VCTK",
-            split="validation" if split == "val" else split,
+            "Andemand11/VCTK",
+            split=split,
             cache_dir=None if data_dir is None else str(data_dir),
         )
+
+    @cached_property
+    def metadata(self) -> list[dict[str, Any]]:
+        """Metadata dict of every sample, read without decoding audio."""
+        genders = self.dataset.features["gender"].int2str(self.dataset["gender"])
+        return [{"gender": gender} for gender in genders]
 
     def __len__(self) -> int:
         """Return the number of samples in the split.
@@ -57,24 +68,14 @@ class VCTKDataset(Dataset):
             dict[str, Any]: Dictionary containing:
                 - "waveform": torch.Tensor of shape (1, T).
                 - "sample_rate": Audio sample rate as int.
-                - "metadata": Metadata dictionary containing 'accent', 'age',
-                  'gender', and 'text'.
+                - "metadata": Metadata dictionary with the key 'gender'.
         """
         sample = self.dataset[idx]
         waveform = torch.as_tensor(
-            sample["flac"]["array"], dtype=torch.float32
+            sample["audio"]["array"], dtype=torch.float32
         ).unsqueeze(0)
-        sample_rate = int(sample["flac"]["sampling_rate"])
-
-        metadata = {
-            "accent": sample["accent"],
-            "age": sample["age"],
-            "gender": sample["gender"],
-            "text": sample["txt"],
-        }
-
         return {
             "waveform": waveform,
-            "sample_rate": sample_rate,
-            "metadata": metadata,
+            "sample_rate": int(sample["audio"]["sampling_rate"]),
+            "metadata": self.metadata[idx],
         }

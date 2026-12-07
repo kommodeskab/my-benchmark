@@ -111,6 +111,29 @@ def test_global_classification_single_class_raises():
         task.evaluate(train_reps, train_meta, test_reps, test_meta)
 
 
+@pytest.mark.parametrize(
+    ("train_labels", "test_labels", "match"),
+    [
+        ([0, 1, 0, 1], [0, 2], r"do not occur in the training labels: \[2\]"),
+        ([0, 1, 2, 0], [0, 1], r"do not occur in the test labels: \[2\]"),
+    ],
+)
+def test_global_classification_requires_same_classes_in_train_and_test(
+    train_labels, test_labels, match
+):
+    task = GlobalClassificationTask(classifier=KNNBenchmarkClassifier())
+    train_meta = [{"label": label} for label in train_labels]
+    test_meta = [{"label": label} for label in test_labels]
+
+    with pytest.raises(TaskError, match=match):
+        task.evaluate(
+            torch.randn(len(train_meta), 4, 8),
+            train_meta,
+            torch.randn(len(test_meta), 4, 8),
+            test_meta,
+        )
+
+
 @pytest.mark.parametrize("pooling", ["mean", "max", "first", "last"])
 def test_apply_pooling_chunked_matches_unchunked(pooling):
     from audio_benchmark.tasks.base import apply_pooling

@@ -14,3 +14,7 @@ wheels/
 *.pt
 .ruff_cache/
 data/
+
+.env
+
+scripts/upload_*

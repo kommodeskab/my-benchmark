@@ -11,25 +11,40 @@ from audio_benchmark.exceptions import InvalidDatasetError
 
 _FRAME_PAD_VALUES: dict[str, int | float] = {"frame_targets": 0.0, "frame_labels": 0}
 _NUM_SAMPLES_TO_VALIDATE = 5
+_CANDIDATE_POOL_SIZE = 30
 
 
-def validate_subset_args(max_size: int | None, seed: int) -> None:
-    """Validate ``max_size`` and ``seed`` arguments for deterministic subsetting.
+def _validate_size_limit(name: str, value: int | None) -> None:
+    """Raise ValueError if ``value`` is neither None nor a positive integer."""
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, int) or value <= 0
+    ):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+def _validate_seed(seed: int) -> None:
+    """Raise TypeError if ``seed`` is not an integer."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"seed must be an integer, got {seed!r}")
+
+
+def validate_subset_args(
+    limit_train_size: int | None, limit_test_size: int | None, seed: int
+) -> None:
+    """Validate the size limits and seed of a benchmark for deterministic subsetting.
 
     Args:
-        max_size: Optional positive integer sample cap.
+        limit_train_size: Optional positive integer cap on training samples.
+        limit_test_size: Optional positive integer cap on test samples.
         seed: Integer random seed.
 
     Raises:
-        ValueError: If max_size is provided and is not a positive integer.
+        ValueError: If a size limit is provided and is not a positive integer.
         TypeError: If seed is not an integer.
     """
-    if max_size is not None and (
-        isinstance(max_size, bool) or not isinstance(max_size, int) or max_size <= 0
-    ):
-        raise ValueError(f"max_size must be a positive integer, got {max_size!r}")
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise TypeError(f"seed must be an integer, got {seed!r}")
+    _validate_size_limit("limit_train_size", limit_train_size)
+    _validate_size_limit("limit_test_size", limit_test_size)
+    _validate_seed(seed)
 
 
 def deterministic_random_subset(
@@ -56,7 +71,8 @@ def deterministic_random_subset(
         ValueError: If max_size is not a positive integer.
         TypeError: If seed is not an integer.
     """
-    validate_subset_args(max_size, seed)
+    _validate_size_limit("max_size", max_size)
+    _validate_seed(seed)
     if max_size is None:
         return dataset
 
@@ -67,6 +83,150 @@ def deterministic_random_subset(
     generator = torch.Generator().manual_seed(seed)
     indices = torch.randperm(dataset_len, generator=generator)[:max_size].tolist()
     return Subset(dataset, indices)
+
+
+def _count_matrix(labels: Sequence[Sequence[Any]]) -> torch.Tensor:
+    """Return the (num_samples, num_classes) matrix of class label counts per sample."""
+    class_index: dict[Any, int] = {}
+    for sample_labels in labels:
+        for label in sample_labels:
+            class_index.setdefault(label, len(class_index))
+    counts = torch.zeros(len(labels), len(class_index), dtype=torch.float64)
+    for idx, sample_labels in enumerate(labels):
+        for label in sample_labels:
+            counts[idx, class_index[label]] += 1
+    return counts
+
+
+def stratified_subset(
+    dataset: Any,
+    labels: Sequence[Sequence[Any]],
+    max_size: int | None,
+    seed: int = 42,
+) -> Any:
+    """Return a deterministic class-stratified subset of a dataset if max_size is provided.
+
+    Every sample has a list of class labels: one label for global classification, one
+    per frame for frame-wise classification. The subset is built greedily. At every step,
+    ``_CANDIDATE_POOL_SIZE`` unselected samples are drawn at random and the one that
+    brings the subset's overall class distribution closest to that of the full dataset
+    (total variation distance) is added. Until every class is covered, only samples that
+    add the most not-yet-covered classes are eligible, so the subset contains every class
+    whenever the greedy cover fits in ``max_size``.
+
+    If max_size is None or greater than or equal to the dataset length, the original
+    dataset is returned unchanged.
+
+    Args:
+        dataset: Underlying PyTorch-compatible dataset implementing `__len__`.
+        labels: One list of hashable class labels per dataset item, in dataset order.
+        max_size: Maximum number of samples to retain, or None for the full dataset.
+        seed: Random seed for the deterministic sampling. Defaults to 42.
+
+    Returns:
+        Subset | Any: Stratified subset if max_size is specified and smaller than the
+            dataset, otherwise the original dataset.
+
+    Raises:
+        ValueError: If max_size is not a positive integer, if ``labels`` does not have
+            one entry per dataset item or contains no class labels, or if max_size is
+            too small to keep every class.
+        TypeError: If seed is not an integer.
+    """
+    _validate_size_limit("max_size", max_size)
+    _validate_seed(seed)
+    dataset_len = len(dataset)
+    if len(labels) != dataset_len:
+        raise ValueError(
+            f"labels must have one entry per dataset item ({dataset_len}), got {len(labels)}."
+        )
+    if max_size is None or max_size >= dataset_len:
+        return dataset
+
+    counts = _count_matrix(labels)
+    if counts.sum() == 0:
+        raise ValueError("labels contain no class labels.")
+
+    present = counts > 0
+    target = counts.sum(0) / counts.sum()
+    uncovered = torch.ones_like(target, dtype=torch.bool)
+    generator = torch.Generator().manual_seed(seed)
+    remaining = torch.arange(dataset_len)
+    num_remaining = dataset_len
+    selected_total = torch.zeros_like(target)
+    selected: list[int] = []
+    for _ in range(max_size):
+        if uncovered.any():
+            gain = (present[remaining[:num_remaining]] & uncovered).sum(1)
+            eligible = (gain == gain.max()).nonzero().flatten()
+            pool = eligible[
+                torch.randint(
+                    len(eligible), (_CANDIDATE_POOL_SIZE,), generator=generator
+                )
+            ]
+        else:
+            pool = torch.randint(
+                num_remaining, (_CANDIDATE_POOL_SIZE,), generator=generator
+            )
+        candidate_totals = selected_total + counts[remaining[pool]]
+        distribution = candidate_totals / candidate_totals.sum(1, keepdim=True).clamp(
+            min=1.0
+        )
+        best = int(pool[(distribution - target).abs().sum(1).argmin()])
+        chosen = int(remaining[best])
+        selected.append(chosen)
+        selected_total += counts[chosen]
+        uncovered &= ~present[chosen]
+        remaining[best] = remaining[num_remaining - 1]
+        num_remaining -= 1
+
+    if uncovered.any():
+        raise ValueError(
+            f"max_size={max_size} is too small to keep every class: "
+            f"{int(uncovered.sum())} of {len(target)} classes would be missing from the subset."
+        )
+    order = torch.randperm(len(selected), generator=generator).tolist()
+    return Subset(dataset, [selected[i] for i in order])
+
+
+def get_metadata(dataset: Any) -> list[dict[str, Any]]:
+    """Return the metadata dict of every sample, without loading audio where possible.
+
+    Datasets that expose a ``metadata`` list (built from stored columns) are read
+    directly, and ``Subset`` and ``BaseDataset`` wrappers are looked through. For any other
+    dataset, every item is loaded. The fast path returns the raw dataset metadata, so it
+    lacks the ``audio_length`` key that ``BaseDataset`` adds, and ``BaseDataset`` wrappers
+    around frame-level metadata always load every item because cropping and padding
+    change that metadata.
+
+    Args:
+        dataset: Dataset whose items contain a 'metadata' dict.
+
+    Returns:
+        list[dict[str, Any]]: Metadata dicts in dataset order.
+    """
+    stored = _stored_metadata(dataset)
+    if stored is None:
+        return [dataset[idx]["metadata"] for idx in range(len(dataset))]
+    return stored
+
+
+def _stored_metadata(dataset: Any) -> list[dict[str, Any]] | None:
+    """Return metadata stored on a dataset or its wrapped datasets, or None if unavailable.
+
+    Metadata is unavailable if no wrapped dataset stores it, or if a ``BaseDataset`` would
+    crop or pad it (frame-level keys), since the stored metadata is then not what the
+    wrapper returns.
+    """
+    if isinstance(dataset, BaseDataset):
+        inner = _stored_metadata(dataset.dataset)
+        if inner and any(key in inner[0] for key in _FRAME_PAD_VALUES):
+            return None
+        return inner
+    if isinstance(dataset, Subset):
+        parent = _stored_metadata(dataset.dataset)
+        return None if parent is None else [parent[i] for i in dataset.indices]
+    return getattr(dataset, "metadata", None)
 
 
 def parse_dataset_item(item: Any) -> dict[str, Any]:

@@ -16,7 +16,7 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
     """TIMIT speech duration regression benchmark.
 
     - Data: TIMIT (Hugging Face "Andemand11/TIMIT"), its "train" and "test" splits.
-    - Audio: resampled to 16 kHz, cropped or zero-padded to 48,000 samples (3 s), and
+    - Audio: 16 kHz, cropped or zero-padded to 48,000 samples (3 s), and
       normalized to zero mean and unit variance.
     - Task: ``GlobalRegressionTask`` on ``speech_duration`` (seconds from the first word
       onset to the last word offset) with a ``TransformerBenchmarkRegressor`` head on the
@@ -30,33 +30,37 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
     ``run`` for reproducible results.
 
     Args:
-        max_size: Optional cap on the number of samples per split. The subset is a
+        limit_train_size: Optional cap on the number of training samples. The subset is a
             deterministic random permutation drawn with ``seed``.
-        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling when a size limit is set. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
-        ValueError: If max_size is non-positive.
+        ValueError: If limit_train_size or limit_test_size is non-positive.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
-        max_size: int | None = None,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize TIMITSpeechDurationRegressionBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(max_size, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
         train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=TIMITDataset(split="train", data_dir=data_dir),
             test_dataset=TIMITDataset(split="test", data_dir=data_dir),
             sample_rate=16000,
             length=48000,
             normalize=True,
-            max_size=max_size,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
             seed=seed,
         )
         super().__init__(
@@ -73,7 +77,7 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
     """TIMIT phoneme sequence modeling benchmark.
 
     - Data: TIMIT (Hugging Face "Andemand11/TIMIT"), its "train" and "test" splits.
-    - Audio: resampled to 16 kHz and normalized to zero mean and unit variance; clips keep
+    - Audio: 16 kHz and normalized to zero mean and unit variance; clips keep
       their full length.
     - Task: ``SequenceModelingTask`` on ``phonemes`` (phoneme label sequence) with a
       ``TransformerDecoderProbe`` (autoregressive Transformer decoder, greedy decoding).
@@ -84,33 +88,37 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
     ``run`` for reproducible results.
 
     Args:
-        max_size: Optional cap on the number of samples per split. The subset is a
+        limit_train_size: Optional cap on the number of training samples. The subset is a
             deterministic random permutation drawn with ``seed``.
-        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling when a size limit is set. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
-        ValueError: If max_size is non-positive.
+        ValueError: If limit_train_size or limit_test_size is non-positive.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
-        max_size: int | None = None,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize TIMITPhonemeSequenceModelingBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(max_size, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
         train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=TIMITDataset(split="train", data_dir=data_dir),
             test_dataset=TIMITDataset(split="test", data_dir=data_dir),
             sample_rate=16000,
             length=None,
             normalize=True,
-            max_size=max_size,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
             seed=seed,
         )
         super().__init__(
@@ -127,7 +135,7 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
     """TIMIT word sequence modeling benchmark.
 
     - Data: TIMIT (Hugging Face "Andemand11/TIMIT"), its "train" and "test" splits.
-    - Audio: resampled to 16 kHz and normalized to zero mean and unit variance; clips keep
+    - Audio: 16 kHz and normalized to zero mean and unit variance; clips keep
       their full length.
     - Task: ``SequenceModelingTask`` on ``text`` (word sequence) with a
       ``TransformerDecoderProbe`` (autoregressive Transformer decoder, greedy decoding).
@@ -138,33 +146,37 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
     ``run`` for reproducible results.
 
     Args:
-        max_size: Optional cap on the number of samples per split. The subset is a
+        limit_train_size: Optional cap on the number of training samples. The subset is a
             deterministic random permutation drawn with ``seed``.
-        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling when a size limit is set. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
-        ValueError: If max_size is non-positive.
+        ValueError: If limit_train_size or limit_test_size is non-positive.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
-        max_size: int | None = None,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize TIMITTextSequenceModelingBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(max_size, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
         train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=TIMITDataset(split="train", data_dir=data_dir),
             test_dataset=TIMITDataset(split="test", data_dir=data_dir),
             sample_rate=16000,
             length=None,
             normalize=True,
-            max_size=max_size,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
             seed=seed,
         )
         super().__init__(

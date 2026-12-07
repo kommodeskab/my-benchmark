@@ -1,24 +1,28 @@
 """CREMA-D dataset implementation for audio benchmark."""
 
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
 import torch
 from datasets import load_dataset
-from torch.utils.data import Dataset, random_split
+from torch.utils.data import Dataset
 
 
 class CREMADDataset(Dataset):
     """CREMA-D audio dataset for emotion recognition benchmarking.
 
-    Loads the CREMA-D dataset from Hugging Face ("AbstractTTS/CREMA-D") and provides
-    deterministic 80/20 train and validation splits of its single "train" split. The
-    label is the ``major_emotion`` column.
+    Loads the 16 kHz re-hosted CREMA-D dataset from Hugging Face ("Andemand11/CREMA-D"),
+    which has fixed actor-independent, gender-balanced train (~80%) and validation (~20%)
+    splits. The label is the emotion name (anger, disgust, fear, happy, neutral, sad).
 
     Args:
         split: Dataset split to load ('train' or 'val').
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
-        seed: Random seed used for deterministic 80/20 train/val split. Defaults to 42.
+
+    Attributes:
+        metadata: Metadata dict of every sample, read from stored columns without
+            decoding audio.
 
     Raises:
         ValueError: If split is not 'train' or 'val'.
@@ -28,23 +32,23 @@ class CREMADDataset(Dataset):
         self,
         split: Literal["train", "val"],
         data_dir: str | Path | None = None,
-        seed: int = 42,
     ) -> None:
         """Initialize CREMADDataset."""
         if split not in ("train", "val"):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
 
         super().__init__()
-        full_dataset = load_dataset(
-            "AbstractTTS/CREMA-D",
+        self.dataset = load_dataset(
+            "Andemand11/CREMA-D",
+            split=split,
             cache_dir=None if data_dir is None else str(data_dir),
-            split="train",
         )
 
-        generator = torch.Generator().manual_seed(seed)
-        trainset, valset = random_split(full_dataset, [0.8, 0.2], generator=generator)
-
-        self.dataset = trainset if split == "train" else valset
+    @cached_property
+    def metadata(self) -> list[dict[str, Any]]:
+        """Metadata dict of every sample, read without decoding audio."""
+        names = self.dataset.features["label"].int2str(self.dataset["label"])
+        return [{"label": name} for name in names]
 
     def __len__(self) -> int:
         """Return the number of samples in the split.
@@ -64,22 +68,14 @@ class CREMADDataset(Dataset):
             dict[str, Any]: Dictionary containing:
                 - "waveform": torch.Tensor of shape (1, T).
                 - "sample_rate": Audio sample rate as int.
-                - "metadata": Metadata dictionary with keys 'gender', 'transcription', and 'label'.
+                - "metadata": Metadata dictionary with the key 'label'.
         """
         sample = self.dataset[idx]
         waveform = torch.as_tensor(
             sample["audio"]["array"], dtype=torch.float32
         ).unsqueeze(0)
-        sample_rate = int(sample["audio"]["sampling_rate"])
-
-        metadata = {
-            "gender": sample["gender"],
-            "transcription": sample["transcription"],
-            "label": sample["major_emotion"],
-        }
-
         return {
             "waveform": waveform,
-            "sample_rate": sample_rate,
-            "metadata": metadata,
+            "sample_rate": int(sample["audio"]["sampling_rate"]),
+            "metadata": self.metadata[idx],
         }

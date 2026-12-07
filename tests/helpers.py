@@ -36,3 +36,47 @@ class MultiRepModel(nn.Module):
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
         h1 = self.conv1(x)
         return [h1, self.conv2(h1)]
+
+
+def make_hf_dataset(
+    columns: dict[str, list[Any]],
+    class_columns: dict[str, list[str]] | None = None,
+    num_audio_samples: int = 160,
+):
+    """Build an in-memory Hugging Face dataset with a 16 kHz ``audio`` column.
+
+    Args:
+        columns: Plain columns, keyed by name, with one entry per row.
+        class_columns: ClassLabel columns, keyed by name, holding one class name per row.
+        num_audio_samples: Number of samples of each generated clip.
+    """
+    from datasets import Audio, ClassLabel, Dataset, Features, concatenate_datasets
+
+    class_columns = class_columns or {}
+    num_rows = len((columns | class_columns).popitem()[1])
+    plain = Dataset.from_dict(columns) if columns else None
+    classes = {}
+    features = {}
+    for name, values in class_columns.items():
+        names = sorted(set(values))
+        features[name] = ClassLabel(names=names)
+        classes[name] = [names.index(v) for v in values]
+    parts = [
+        Dataset.from_dict(
+            {
+                "audio": [
+                    {
+                        "array": torch.randn(num_audio_samples).numpy(),
+                        "sampling_rate": 16000,
+                    }
+                    for _ in range(num_rows)
+                ]
+            },
+            features=Features({"audio": Audio(sampling_rate=16000)}),
+        )
+    ]
+    if plain is not None:
+        parts.append(plain)
+    if classes:
+        parts.append(Dataset.from_dict(classes, features=Features(features)))
+    return concatenate_datasets(parts, axis=1)

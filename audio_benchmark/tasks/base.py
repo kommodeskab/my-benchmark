@@ -18,6 +18,7 @@ from sklearn.preprocessing import LabelEncoder
 from torch.utils.data import Dataset
 
 from audio_benchmark.classifiers.models import BaseClassifier
+from audio_benchmark.dataset import get_metadata
 from audio_benchmark.exceptions import TaskError
 from audio_benchmark.regressors.models import BaseRegressor
 from audio_benchmark.utils import (
@@ -184,8 +185,21 @@ def encode_classification_labels(
         tuple[torch.Tensor, torch.Tensor]: Encoded y_train and y_test.
 
     Raises:
-        TaskError: If fewer than 2 distinct classes exist.
+        TaskError: If fewer than 2 distinct classes exist, or if the train and test
+            labels do not contain exactly the same classes.
     """
+    missing_in_train = set(test_labels) - set(train_labels)
+    if missing_in_train:
+        raise TaskError(
+            f"{task_label} test labels contain classes that do not occur in the "
+            f"training labels: {sorted(missing_in_train, key=str)}."
+        )
+    missing_in_test = set(train_labels) - set(test_labels)
+    if missing_in_test:
+        raise TaskError(
+            f"{task_label} training labels contain classes that do not occur in the "
+            f"test labels: {sorted(missing_in_test, key=str)}."
+        )
     encoder = fit_label_encoder(train_labels + test_labels, task_label)
     y_train = torch.as_tensor(encoder.transform(train_labels), dtype=torch.long)
     y_test = torch.as_tensor(encoder.transform(test_labels), dtype=torch.long)
@@ -399,10 +413,13 @@ class BaseTask(ABC):
     def extract_metadata(dataset: Dataset) -> list[dict[str, Any]]:
         """Return the metadata dict of every sample in a dataset.
 
+        Uses stored metadata columns when the dataset provides them (see
+        ``audio_benchmark.dataset.get_metadata``), otherwise loads every item.
+
         Args:
             dataset: Dataset whose items contain a 'metadata' dict.
 
         Returns:
             list[dict[str, Any]]: Metadata dicts in dataset order.
         """
-        return [dataset[idx]["metadata"] for idx in range(len(dataset))]
+        return get_metadata(dataset)

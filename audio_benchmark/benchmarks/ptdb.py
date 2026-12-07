@@ -1,6 +1,7 @@
 """Pre-defined PTDB-TUG pitch and voice activity classification benchmarks."""
 
 from pathlib import Path
+from typing import Any
 
 from audio_benchmark.benchmark import AudioBenchmark
 from audio_benchmark.benchmarks._common import prepare_benchmark_datasets
@@ -10,48 +11,69 @@ from audio_benchmark.datasets.ptdb import PTDBTUGDataset
 from audio_benchmark.tasks.frame_classification import FrameClassificationTask
 
 
+def _pitch_class_labels(metadata: list[dict[str, Any]]) -> list[list[int]]:
+    """Return the voiced pitch class of every frame of every clip (unvoiced excluded)."""
+    return [meta["cents_class"][meta["cents_class"] > 0].tolist() for meta in metadata]
+
+
+def _voice_activity_labels(metadata: list[dict[str, Any]]) -> list[list[int]]:
+    """Return the voiced (1) / unvoiced (0) label of every frame of every clip."""
+    return [(meta["voice_activity"] > 0).long().tolist() for meta in metadata]
+
+
 class PTDBPitchClassificationBenchmark(AudioBenchmark):
     """PTDB-TUG frame-level pitch classification benchmark.
 
-    - Data: PTDB-TUG (Hugging Face "gilkeyio/ptdb-tug"), 80/20 random train/validation
-      split with a fixed split seed of 42. Each clip is trimmed to its voiced region plus
+    - Data: PTDB-TUG (Hugging Face "Andemand11/PTDB-TUG"), fixed 80/20 random
+      train/validation split by utterance. Each clip is trimmed to its voiced region plus
       10 annotation frames on each side, so clips contain little silence.
-    - Audio: resampled to 16 kHz and normalized to zero mean and unit variance; clips keep
+    - Audio: 16 kHz and normalized to zero mean and unit variance; clips keep
       their own length.
-    - Task: ``FrameClassificationTask`` on ``cents_class`` (10 equal-width cents bins over
-      55-550 Hz, one label per 10 ms frame) with a ``RidgeBenchmarkClassifier`` head.
+    - Task: ``FrameClassificationTask`` on ``cents_class`` (12 equal-frequency pitch bins,
+      one label per 10 ms frame) with a ``RidgeBenchmarkClassifier`` head.
       Unvoiced frames (class 0) are excluded from both training and scoring via
       ``ignore_label=0``. Main metric: frame accuracy.
 
     Args:
-        max_size: Optional cap on the number of samples per split. The subset is a
-            deterministic random permutation drawn with ``seed``.
-        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        limit_train_size: Optional cap on the number of training samples. The subset is a
+            class-stratified selection drawn with ``seed`` over the per-frame pitch classes:
+            every class occurs at least once and the frame class distribution follows the
+            full split.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling when a size limit is set. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
-        ValueError: If max_size is non-positive.
+        ValueError: If limit_train_size or limit_test_size is non-positive, or too small
+            to keep every class.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
-        max_size: int | None = None,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize PTDBPitchClassificationBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(max_size, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
+        train_data = PTDBTUGDataset(split="train", data_dir=data_dir)
+        test_data = PTDBTUGDataset(split="val", data_dir=data_dir)
         train_ds, val_ds = prepare_benchmark_datasets(
-            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir, seed=42),
-            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir, seed=42),
+            train_dataset=train_data,
+            test_dataset=test_data,
             sample_rate=16000,
             length=None,
             normalize=True,
-            max_size=max_size,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
             seed=seed,
+            train_labels=_pitch_class_labels(train_data.metadata),
+            test_labels=_pitch_class_labels(test_data.metadata),
         )
         super().__init__(
             train_dataset=train_ds,
@@ -67,44 +89,54 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
 class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
     """PTDB-TUG frame-level voice activity classification benchmark.
 
-    - Data: PTDB-TUG (Hugging Face "gilkeyio/ptdb-tug"), 80/20 random train/validation
-      split with a fixed split seed of 42. Each clip is trimmed to its voiced region plus
+    - Data: PTDB-TUG (Hugging Face "Andemand11/PTDB-TUG"), fixed 80/20 random
+      train/validation split by utterance. Each clip is trimmed to its voiced region plus
       10 annotation frames on each side, so clips contain little silence.
-    - Audio: resampled to 16 kHz and normalized to zero mean and unit variance; clips keep
+    - Audio: 16 kHz and normalized to zero mean and unit variance; clips keep
       their own length.
     - Task: ``FrameClassificationTask`` on ``voice_activity`` (voiced/unvoiced, one label
       per 10 ms frame) with a ``RidgeBenchmarkClassifier`` head. Main metric: frame
       accuracy.
 
     Args:
-        max_size: Optional cap on the number of samples per split. The subset is a
-            deterministic random permutation drawn with ``seed``.
-        seed: Seed for subset sampling when ``max_size`` is set. Defaults to 42.
+        limit_train_size: Optional cap on the number of training samples. The subset is a
+            class-stratified selection drawn with ``seed`` over the per-frame voiced and
+            unvoiced labels, so the frame class distribution follows the full split.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling when a size limit is set. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
-        ValueError: If max_size is non-positive.
+        ValueError: If limit_train_size or limit_test_size is non-positive, or too small
+            to keep every class.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
-        max_size: int | None = None,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize PTDBVoiceActivityClassificationBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(max_size, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
+        train_data = PTDBTUGDataset(split="train", data_dir=data_dir)
+        test_data = PTDBTUGDataset(split="val", data_dir=data_dir)
         train_ds, val_ds = prepare_benchmark_datasets(
-            train_dataset=PTDBTUGDataset(split="train", data_dir=data_dir, seed=42),
-            test_dataset=PTDBTUGDataset(split="val", data_dir=data_dir, seed=42),
+            train_dataset=train_data,
+            test_dataset=test_data,
             sample_rate=16000,
             length=None,
             normalize=True,
-            max_size=max_size,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
             seed=seed,
+            train_labels=_voice_activity_labels(train_data.metadata),
+            test_labels=_voice_activity_labels(test_data.metadata),
         )
         super().__init__(
             train_dataset=train_ds,

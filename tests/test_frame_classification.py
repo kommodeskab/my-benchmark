@@ -9,7 +9,7 @@ from audio_benchmark import (
     LogisticBenchmarkClassifier,
     MLPBenchmarkClassifier,
 )
-from audio_benchmark.exceptions import InvalidDatasetError
+from audio_benchmark.exceptions import InvalidDatasetError, TaskError
 from audio_benchmark.tasks.frame_classification import FrameClassificationTask
 
 
@@ -202,3 +202,14 @@ def test_frame_classification_ignore_label():
     info_single = task.examine_data(MetadataDataset(mixed_meta, audio_length=30))
     assert info_single["train_frames"] == 4
     assert info_single["test_frames"] == 0
+
+
+def test_frame_classification_requires_same_classes_in_train_and_test():
+    task = FrameClassificationTask(
+        classifier=KNNBenchmarkClassifier(), label_key="frame_labels"
+    )
+    train_meta = [{"frame_labels": [0, 1, 2, 0]} for _ in range(3)]
+    test_meta = [{"frame_labels": [0, 1, 0, 1]} for _ in range(2)]
+
+    with pytest.raises(TaskError, match=r"do not occur in the test labels: \[2\]"):
+        task.evaluate(torch.randn(3, 4, 8), train_meta, torch.randn(2, 4, 8), test_meta)

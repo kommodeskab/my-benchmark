@@ -1,10 +1,11 @@
 """Speech Commands dataset implementation for audio benchmark."""
 
-import os
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
-import torchaudio
+import torch
+from datasets import load_dataset
 from torch.utils.data import Dataset
 
 SPEECHCOMMANDS_LABELS: tuple[str, ...] = (
@@ -45,26 +46,21 @@ SPEECHCOMMANDS_LABELS: tuple[str, ...] = (
     "zero",
 )
 
-_SPLIT_TO_SUBSET: dict[str, str] = {
-    "train": "training",
-    "val": "validation",
-    "test": "testing",
-}
-_LABEL_TO_INDEX: dict[str, int] = {
-    label: index for index, label in enumerate(SPEECHCOMMANDS_LABELS)
-}
-
 
 class SpeechCommandsDataset(Dataset):
-    """Speech Commands dataset for spoken command classification benchmarking.
+    """Speech Commands v0.02 keyword spotting dataset.
 
-    Uses ``torchaudio.datasets.SPEECHCOMMANDS`` (v0.02, official split lists) to load
-    35 spoken command words. The label is the index of the word in ``SPEECHCOMMANDS_LABELS``.
+    Loads the re-hosted Speech Commands dataset from Hugging Face
+    ("Andemand11/SpeechCommands") with the official train, validation and test splits.
+    The label is the index of the spoken word in ``SPEECHCOMMANDS_LABELS`` (35 words).
 
     Args:
         split: Dataset split to load ('train', 'val', or 'test').
-        data_dir: Root directory of the torchaudio dataset. Created if it does not exist.
-        download: Whether to download dataset files if not already present. Defaults to True.
+        data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
+
+    Attributes:
+        metadata: Metadata dict of every sample, read from stored columns without
+            decoding audio.
 
     Raises:
         ValueError: If split is not 'train', 'val', or 'test'.
@@ -73,22 +69,25 @@ class SpeechCommandsDataset(Dataset):
     def __init__(
         self,
         split: Literal["train", "val", "test"],
-        data_dir: str | Path,
-        download: bool = True,
+        data_dir: str | Path | None = None,
     ) -> None:
         """Initialize SpeechCommandsDataset."""
-        if split not in _SPLIT_TO_SUBSET:
+        if split not in ("train", "val", "test"):
             raise ValueError(
-                f"split must be one of {list(_SPLIT_TO_SUBSET)}, got {split!r}"
+                f"split must be one of ['train', 'val', 'test'], got {split!r}"
             )
 
         super().__init__()
-        os.makedirs(data_dir, exist_ok=True)
-        self.dataset = torchaudio.datasets.SPEECHCOMMANDS(
-            root=str(data_dir),
-            subset=_SPLIT_TO_SUBSET[split],
-            download=download,
+        self.dataset = load_dataset(
+            "Andemand11/SpeechCommands",
+            split=split,
+            cache_dir=None if data_dir is None else str(data_dir),
         )
+
+    @cached_property
+    def metadata(self) -> list[dict[str, Any]]:
+        """Metadata dict of every sample, read without decoding audio."""
+        return [{"label": label} for label in self.dataset["label"]]
 
     def __len__(self) -> int:
         """Return the number of samples in the split.
@@ -108,21 +107,14 @@ class SpeechCommandsDataset(Dataset):
             dict[str, Any]: Dictionary containing:
                 - "waveform": torch.Tensor of shape (1, T).
                 - "sample_rate": Audio sample rate as int.
-                - "metadata": Metadata dictionary with keys 'label', 'text', 'speaker_id',
-                  and 'utterance_number'.
+                - "metadata": Metadata dictionary with the key 'label'.
         """
-        waveform, sample_rate, label_string, speaker_id, utterance_number = (
-            self.dataset[idx]
-        )
-        label = _LABEL_TO_INDEX[label_string]
-
+        sample = self.dataset[idx]
+        waveform = torch.as_tensor(
+            sample["audio"]["array"], dtype=torch.float32
+        ).unsqueeze(0)
         return {
             "waveform": waveform,
-            "sample_rate": int(sample_rate),
-            "metadata": {
-                "label": label,
-                "text": label_string,
-                "speaker_id": speaker_id,
-                "utterance_number": utterance_number,
-            },
+            "sample_rate": int(sample["audio"]["sampling_rate"]),
+            "metadata": self.metadata[idx],
         }

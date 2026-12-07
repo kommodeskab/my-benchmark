@@ -120,7 +120,8 @@ class GlobalClassificationTask(BaseTask):
             dict[str, Any]: Classification metrics.
 
         Raises:
-            TaskError: If inputs are inconsistent or fewer than 2 classes exist.
+            TaskError: If inputs are inconsistent, fewer than 2 classes exist, or
+                train and test do not contain the same classes.
             InvalidDatasetError: If a label is missing.
         """
         train_labels = self._extract_split_labels(
