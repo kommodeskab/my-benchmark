@@ -14,6 +14,7 @@ from audio_benchmark.tasks.base import (
     encode_classification_labels,
     fit_and_evaluate,
     fit_label_encoder,
+    majority_class_accuracy,
     normalize_metric,
 )
 from audio_benchmark.tasks.frame_alignment import (
@@ -31,7 +32,6 @@ class FrameClassificationTask(BaseTask):
     """
 
     metric = "accuracy"
-    m_min = 0.0
     m_max = 1.0
 
     def __init__(
@@ -166,12 +166,14 @@ class FrameClassificationTask(BaseTask):
             self.classifier, X_train, y_train, X_test, y_test
         )
         value = float(metrics[self.metric])
+        baseline_value = majority_class_accuracy(y_train, y_test)
 
         return {
             "task": self.name,
             "classifier": self.classifier.__class__.__name__,
             "value": value,
-            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
+            "baseline_value": baseline_value,
+            "normalized_value": normalize_metric(value, baseline_value, self.m_max),
             "accuracy": metrics["accuracy"],
             "macro_f1": metrics["macro_f1"],
             "micro_f1": metrics["micro_f1"],
@@ -204,7 +206,7 @@ class FrameClassificationTask(BaseTask):
         )
         encoder = fit_label_encoder(train_labels + test_labels, "Frame classification")
         train_counts, baseline = compute_classification_baseline(
-            train_labels, test_labels, encoder, self.metric, self.m_min, self.m_max
+            train_labels, test_labels, encoder, self.metric
         )
         frame_length = len(
             self._parse_clip_labels(train_metadata[0], 0, "Train sample")

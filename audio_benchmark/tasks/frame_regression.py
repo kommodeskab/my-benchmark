@@ -13,6 +13,7 @@ from audio_benchmark.tasks.base import (
     BaseTask,
     compute_regression_baseline,
     fit_and_evaluate,
+    mean_predictor_r2,
     normalize_metric,
 )
 from audio_benchmark.tasks.frame_alignment import (
@@ -30,7 +31,6 @@ class FrameRegressionTask(BaseTask):
     """
 
     metric = "r2"
-    m_min = 0.0
     m_max = 1.0
 
     def __init__(
@@ -149,12 +149,14 @@ class FrameRegressionTask(BaseTask):
             self.regressor, X_train, y_train, X_test, y_test
         )
         value = float(metrics[self.metric])
+        baseline_value = mean_predictor_r2(y_train, y_test)
 
         return {
             "task": self.name,
             "regressor": self.regressor.__class__.__name__,
             "value": value,
-            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
+            "baseline_value": baseline_value,
+            "normalized_value": normalize_metric(value, baseline_value, self.m_max),
             "mse": metrics["mse"],
             "rmse": metrics["rmse"],
             "mae": metrics["mae"],
@@ -197,7 +199,7 @@ class FrameRegressionTask(BaseTask):
             else train_targets_np
         )
         baseline = compute_regression_baseline(
-            train_targets_np, test_targets_np, self.metric, self.m_min, self.m_max
+            train_targets_np, test_targets_np, self.metric
         )
         frame_length = len(
             self._parse_clip_targets(train_metadata[0], 0, "Train sample")

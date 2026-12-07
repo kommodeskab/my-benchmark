@@ -14,6 +14,7 @@ from audio_benchmark.tasks.base import (
     encode_classification_labels,
     fit_and_evaluate,
     fit_label_encoder,
+    majority_class_accuracy,
     normalize_metric,
     select_clip_features,
 )
@@ -28,7 +29,6 @@ class GlobalClassificationTask(BaseTask):
     """
 
     metric = "accuracy"
-    m_min = 0.0
     m_max = 1.0
 
     def __init__(
@@ -143,13 +143,15 @@ class GlobalClassificationTask(BaseTask):
             self.classifier, X_train, y_train, X_test, y_test
         )
         value = float(metrics[self.metric])
+        baseline_value = majority_class_accuracy(y_train, y_test)
 
         return {
             "task": self.name,
             "classifier": self.classifier.__class__.__name__,
             "pooling": pooling_name,
             "value": value,
-            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
+            "baseline_value": baseline_value,
+            "normalized_value": normalize_metric(value, baseline_value, self.m_max),
             "accuracy": metrics["accuracy"],
             "macro_f1": metrics["macro_f1"],
             "micro_f1": metrics["micro_f1"],
@@ -177,7 +179,7 @@ class GlobalClassificationTask(BaseTask):
         test_labels = [m[self.label_key] for m in test_metadata]
         encoder = fit_label_encoder(train_labels + test_labels, "Global classification")
         train_counts, baseline = compute_classification_baseline(
-            train_labels, test_labels, encoder, self.metric, self.m_min, self.m_max
+            train_labels, test_labels, encoder, self.metric
         )
         classes = [str(c) for c in encoder.classes_]
         num_test = len(test_metadata) if testset is not None else 0

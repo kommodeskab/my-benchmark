@@ -28,22 +28,58 @@ from audio_benchmark.utils import (
 )
 
 
-def normalize_metric(value: float, m_min: float, m_max: float) -> float:
-    """Normalize a raw metric value to [0, 1] using its worst and best possible values.
+def normalize_metric(value: float, baseline: float, best: float) -> float:
+    """Normalize a raw metric value so the baseline scores 0 and the best possible value 1.
 
-    Computes (value - m_min) / (m_max - m_min), clamped to [0, 1]. Passing m_min > m_max
-    handles metrics where lower is better (e.g. token error rate).
+    Computes (value - baseline) / (best - baseline). The result is not clamped: values
+    worse than the baseline are negative. Passing best < baseline handles metrics where
+    lower is better (e.g. token error rate).
 
     Args:
         value: Raw metric value.
-        m_min: Worst possible metric value.
-        m_max: Best possible metric value.
+        baseline: Value of the task's trivial baseline predictor on the same test split.
+        best: Best possible metric value.
 
     Returns:
-        float: Normalized metric value in [0, 1].
+        float: Normalized metric value (0 = baseline, 1 = best possible).
+
+    Raises:
+        TaskError: If the baseline already attains the best possible value.
     """
-    normalized = (float(value) - m_min) / (m_max - m_min)
-    return float(min(max(normalized, 0.0), 1.0))
+    if baseline == best:
+        raise TaskError(
+            f"Cannot normalize the metric: the baseline already attains the best "
+            f"possible value ({best})."
+        )
+    return float((float(value) - baseline) / (best - baseline))
+
+
+def majority_class_accuracy(y_train: torch.Tensor, y_test: torch.Tensor) -> float:
+    """Return the test accuracy of a predictor that always outputs the most common train class.
+
+    Args:
+        y_train: Encoded training labels.
+        y_test: Encoded test labels.
+
+    Returns:
+        float: Fraction of test labels equal to the majority training class.
+    """
+    majority = torch.bincount(y_train).argmax()
+    return float((y_test == majority).float().mean())
+
+
+def mean_predictor_r2(y_train: torch.Tensor, y_test: torch.Tensor) -> float:
+    """Return the test R^2 of a predictor that always outputs the training mean.
+
+    Args:
+        y_train: Training targets.
+        y_test: Test targets.
+
+    Returns:
+        float: R^2 of the constant prediction on the test targets.
+    """
+    prediction = np.full(len(y_test), float(y_train.mean()))
+    return float(r2_score(y_test.numpy(), prediction))
 
 
 def apply_pooling(
@@ -211,8 +247,6 @@ def compute_classification_baseline(
     test_labels: list[Any],
     encoder: LabelEncoder,
     metric: str,
-    m_min: float,
-    m_max: float,
 ) -> tuple[Counter[Any], dict[str, Any]]:
     """Compute metrics of a majority-class predictor.
 
@@ -221,8 +255,6 @@ def compute_classification_baseline(
         test_labels: Raw test labels the baseline is scored on.
         encoder: Label encoder fitted on all labels.
         metric: Name of the task's main metric.
-        m_min: Worst possible value of the main metric.
-        m_max: Best possible value of the main metric.
 
     Returns:
         tuple[Counter, dict[str, Any]]: Training label counts and baseline metrics.
@@ -238,7 +270,6 @@ def compute_classification_baseline(
         "baseline_strategy": "majority_class",
         "baseline_metric": metric,
         "baseline_value": baseline_accuracy,
-        "baseline_normalized_value": normalize_metric(baseline_accuracy, m_min, m_max),
         "baseline_accuracy": baseline_accuracy,
         "baseline_macro_f1": float(
             f1_score(y_test, y_pred_baseline, average="macro", zero_division=0)
@@ -255,8 +286,6 @@ def compute_regression_baseline(
     y_train: np.ndarray,
     y_test: np.ndarray,
     metric: str,
-    m_min: float,
-    m_max: float,
 ) -> dict[str, Any]:
     """Compute metrics of a predictor that always outputs the training mean.
 
@@ -264,8 +293,6 @@ def compute_regression_baseline(
         y_train: Training targets.
         y_test: Test targets the baseline is scored on.
         metric: Name of the task's main metric.
-        m_min: Worst possible value of the main metric.
-        m_max: Best possible value of the main metric.
 
     Returns:
         dict[str, Any]: Baseline metrics.
@@ -278,7 +305,6 @@ def compute_regression_baseline(
         "baseline_strategy": "mean_predictor",
         "baseline_metric": metric,
         "baseline_value": baseline_r2,
-        "baseline_normalized_value": normalize_metric(baseline_r2, m_min, m_max),
         "baseline_r2": baseline_r2,
         "baseline_mse": baseline_mse,
         "baseline_rmse": float(np.sqrt(baseline_mse)),
@@ -292,12 +318,10 @@ class BaseTask(ABC):
     Attributes:
         name: Identifier of the task, reported in benchmark results.
         metric: Name of the main metric reported as ``value``.
-        m_min: Worst possible value of the main metric (used for normalization).
         m_max: Best possible value of the main metric (used for normalization).
     """
 
     metric: str
-    m_min: float
     m_max: float
 
     def __init__(self, name: str):

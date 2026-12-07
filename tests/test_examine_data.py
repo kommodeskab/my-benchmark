@@ -42,7 +42,6 @@ def test_global_classification_examine_data():
     assert info["baseline_strategy"] == "majority_class"
     assert info["baseline_metric"] == "accuracy"
     assert 0.0 <= info["baseline_value"] <= 1.0
-    assert info["baseline_normalized_value"] == pytest.approx(info["baseline_value"])
     assert info["baseline_accuracy"] == info["baseline_value"]
     assert info["chance_level"] == 0.5
 
@@ -83,7 +82,6 @@ def test_regression_examine_data():
     assert info["baseline_strategy"] == "mean_predictor"
     assert info["baseline_metric"] == "r2"
     assert "baseline_value" in info
-    assert "baseline_normalized_value" in info
     assert "baseline_mse" in info
     assert "baseline_rmse" in info
     assert "baseline_mae" in info
@@ -98,7 +96,6 @@ def test_regression_examine_data_single_split():
 
     assert info["baseline_metric"] == "r2"
     assert info["baseline_value"] == info["baseline_r2"]
-    assert info["baseline_normalized_value"] == 0.0
 
 
 def test_regression_examine_data_invalid_target():
@@ -162,7 +159,6 @@ def test_frame_regression_examine_data():
     assert info["baseline_strategy"] == "mean_predictor"
     assert info["baseline_metric"] == "r2"
     assert info["baseline_value"] == info["baseline_r2"]
-    assert 0.0 <= info["baseline_normalized_value"] <= 1.0
 
 
 def test_sequence_modeling_examine_data():

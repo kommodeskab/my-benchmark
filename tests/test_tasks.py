@@ -1,6 +1,7 @@
 """Behaviour shared by every task: head validation, metric reporting, end-to-end runs."""
 
 import pytest
+import torch
 
 from audio_benchmark import (
     AudioBenchmark,
@@ -17,7 +18,12 @@ from audio_benchmark import (
     SequenceModelingTask,
     TransformerDecoderProbe,
 )
-from audio_benchmark.tasks.base import normalize_metric
+from audio_benchmark.exceptions import TaskError
+from audio_benchmark.tasks.base import (
+    majority_class_accuracy,
+    mean_predictor_r2,
+    normalize_metric,
+)
 
 TASK_FACTORIES = {
     "global_classification": lambda: GlobalClassificationTask(
@@ -66,15 +72,29 @@ def test_task_rejects_non_head_objects(task_cls, head_arg, match):
         task_cls(**{head_arg: None})
 
 
-def test_normalize_metric_clips_and_supports_inverted_range():
-    assert normalize_metric(0.85, 0.0, 1.0) == pytest.approx(0.85)
-    assert normalize_metric(-0.5, 0.0, 1.0) == 0.0
-    assert normalize_metric(1.2, 0.0, 1.0) == 1.0
+def test_normalize_metric_is_anchored_at_baseline_and_unclamped():
+    assert normalize_metric(0.5, 0.5, 1.0) == 0.0
+    assert normalize_metric(1.0, 0.5, 1.0) == 1.0
+    assert normalize_metric(0.75, 0.5, 1.0) == pytest.approx(0.5)
+    assert normalize_metric(0.4, 0.5, 1.0) == pytest.approx(-0.2)
+    assert normalize_metric(-0.5, 0.0, 1.0) == pytest.approx(-0.5)
 
-    # Token error rate: lower is better, so the range is inverted.
+    # Token error rate: lower is better, so best < baseline.
     assert normalize_metric(0.2, 1.0, 0.0) == pytest.approx(0.8)
-    assert normalize_metric(0.0, 1.0, 0.0) == 1.0
-    assert normalize_metric(1.5, 1.0, 0.0) == 0.0
+    assert normalize_metric(1.5, 1.0, 0.0) == pytest.approx(-0.5)
+
+    with pytest.raises(TaskError, match="baseline already attains"):
+        normalize_metric(0.9, 1.0, 1.0)
+
+
+def test_baseline_predictors():
+    y_train = torch.tensor([0, 0, 1, 2])
+    y_test = torch.tensor([0, 1, 0, 0, 2])
+    assert majority_class_accuracy(y_train, y_test) == pytest.approx(0.6)
+
+    targets = torch.tensor([1.0, 2.0, 3.0])
+    assert mean_predictor_r2(targets, targets) == pytest.approx(0.0)
+    assert mean_predictor_r2(targets, targets + 1.0) < 0.0
 
 
 @pytest.mark.parametrize("task_key", list(TASK_FACTORIES))
@@ -96,5 +116,5 @@ def test_benchmark_runs_every_task_end_to_end(task_key):
         assert result.task_name == task.name
         assert result.value == result.metrics[task.metric]
         assert result.normalized_value == pytest.approx(
-            normalize_metric(result.value, task.m_min, task.m_max)
+            normalize_metric(result.value, result.metrics["baseline_value"], task.m_max)
         )

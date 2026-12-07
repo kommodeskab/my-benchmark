@@ -28,7 +28,6 @@ class SequenceModelingTask(BaseTask):
     """
 
     metric = "token_error_rate"
-    m_min = 1.0
     m_max = 0.0
 
     def __init__(
@@ -174,6 +173,9 @@ class SequenceModelingTask(BaseTask):
         pred_tokens = [vocab.decode(ids) for ids in pred_id_sequences]
 
         ter, seq_acc = compute_token_error_rate(raw_test_targets, pred_tokens)
+        baseline_ter, _ = compute_token_error_rate(
+            raw_test_targets, [[] for _ in raw_test_targets]
+        )
         word_metrics: dict[str, Any] = {}
         if self.word_delimiter is not None:
             word_metrics["word_error_rate"], _ = compute_token_error_rate(
@@ -188,7 +190,8 @@ class SequenceModelingTask(BaseTask):
             **word_metrics,
             "sequence_accuracy": seq_acc,
             "value": ter,
-            "normalized_value": normalize_metric(ter, self.m_min, self.m_max),
+            "baseline_value": baseline_ter,
+            "normalized_value": normalize_metric(ter, baseline_ter, self.m_max),
             "main_metric": self.metric,
             "training_time": training_time,
         }
@@ -249,9 +252,6 @@ class SequenceModelingTask(BaseTask):
             "baseline_strategy": "empty_sequence",
             "baseline_metric": self.metric,
             "baseline_value": baseline_ter,
-            "baseline_normalized_value": normalize_metric(
-                baseline_ter, self.m_min, self.m_max
-            ),
             "baseline_token_error_rate": baseline_ter,
             "baseline_sequence_accuracy": baseline_seq_acc,
         }

@@ -168,7 +168,7 @@ print(benchmark.task.examine_data(train, test))  # dataset stats and a trivial b
 
 `run()` returns one `BenchmarkResult` per representation:
 - `value`: the task's main metric
-- `normalized_value`: the main metric mapped to [0, 1], higher is better
+- `normalized_value`: the main metric rescaled so that the task's trivial baseline scores 0 and the best possible value scores 1, `(value - baseline) / (best - baseline)`; it is not clamped, so it is negative when the model is worse than the baseline. The baseline is the majority-class predictor (classification), the training-mean predictor (regression, R²) or the empty prediction (sequence error rates), scored on the same test split, and is reported as `baseline_value`.
 - `metrics`: all metrics, including `training_time`
 - `print_summary()`: prints everything
 

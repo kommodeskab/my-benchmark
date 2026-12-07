@@ -22,7 +22,8 @@ class BenchmarkResult:
         model_name: Identifier of the representation model.
         task_name: Identifier of the executed benchmark task.
         metrics: Metric names mapped to their values. Always contains "value" (the task's
-            main metric) and "normalized_value" (main metric mapped to [0, 1], higher is better).
+            main metric) and "normalized_value" (main metric rescaled so the trivial baseline scores 0
+            and the best possible value scores 1; negative if worse than the baseline).
         representations_shape: Unpooled shape (N, T_i, C_i) of the training representations.
         representation_index: Index of the evaluated representation in the model's output list.
     """
@@ -40,7 +41,7 @@ class BenchmarkResult:
 
     @property
     def normalized_value(self) -> Any:
-        """Main metric value mapped to [0, 1], where higher is better."""
+        """Main metric rescaled so the baseline scores 0 and the best possible value 1 (not clamped)."""
         return self.metrics["normalized_value"]
 
     def print_summary(self) -> None:

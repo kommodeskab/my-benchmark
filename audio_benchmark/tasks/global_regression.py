@@ -13,6 +13,7 @@ from audio_benchmark.tasks.base import (
     BaseTask,
     compute_regression_baseline,
     fit_and_evaluate,
+    mean_predictor_r2,
     normalize_metric,
     select_clip_features,
 )
@@ -27,7 +28,6 @@ class GlobalRegressionTask(BaseTask):
     """
 
     metric = "r2"
-    m_min = 0.0
     m_max = 1.0
 
     def __init__(
@@ -150,13 +150,15 @@ class GlobalRegressionTask(BaseTask):
             self.regressor, X_train, y_train, X_test, y_test
         )
         value = float(metrics[self.metric])
+        baseline_value = mean_predictor_r2(y_train, y_test)
 
         return {
             "task": self.name,
             "regressor": self.regressor.__class__.__name__,
             "pooling": pooling_name,
             "value": value,
-            "normalized_value": normalize_metric(value, self.m_min, self.m_max),
+            "baseline_value": baseline_value,
+            "normalized_value": normalize_metric(value, baseline_value, self.m_max),
             "mse": metrics["mse"],
             "rmse": metrics["rmse"],
             "mae": metrics["mae"],
@@ -194,9 +196,7 @@ class GlobalRegressionTask(BaseTask):
             if testset is not None
             else y_train
         )
-        baseline = compute_regression_baseline(
-            y_train, y_test, self.metric, self.m_min, self.m_max
-        )
+        baseline = compute_regression_baseline(y_train, y_test, self.metric)
         num_test = len(test_metadata) if testset is not None else 0
 
         return {
