@@ -62,7 +62,7 @@ class MockDataset(Dataset):
                 "gender": ["F", "M"][idx % 2],
                 "speech_duration": 0.5 + 0.1 * idx,
                 "phonemes": ["sh", "iy", "hh"][: 1 + idx % 3],
-                "text": ["she", "had"],
+                "characters": list("she had"),
                 "cents_class": [(idx + f) % 4 for f in range(num_frames)],
                 "voice_activity": [(idx + f) % 2 for f in range(num_frames)],
             },
@@ -121,7 +121,7 @@ SPECS = [
         TransformerBenchmarkRegressor,
         "target_key",
         "speech_duration",
-        48000,
+        128000,
     ),
     Spec(
         TIMITPhonemeSequenceModelingBenchmark,
@@ -140,7 +140,7 @@ SPECS = [
         "probe",
         TransformerDecoderProbe,
         "target_key",
-        "text",
+        "characters",
         None,
     ),
     Spec(
@@ -167,6 +167,12 @@ SPECS = [
 ]
 IDS = [spec.benchmark.__name__ for spec in SPECS]
 CHEAP_SPECS = [spec for spec in SPECS if spec.head is RidgeBenchmarkClassifier]
+FULL_SPLIT_BENCHMARKS = (
+    TIMITPhonemeSequenceModelingBenchmark,
+    TIMITTextSequenceModelingBenchmark,
+)
+LIMITABLE_SPECS = [s for s in SPECS if s.benchmark not in FULL_SPLIT_BENCHMARKS]
+LIMITABLE_IDS = [s.benchmark.__name__ for s in LIMITABLE_SPECS]
 
 
 def build(spec: Spec, train_size=10, test_size=6, **benchmark_args):
@@ -193,7 +199,7 @@ def test_benchmark_configuration(spec):
     assert getattr(benchmark.task, "ignore_label", None) == spec.ignore_label
 
 
-@pytest.mark.parametrize("spec", SPECS, ids=IDS)
+@pytest.mark.parametrize("spec", LIMITABLE_SPECS, ids=LIMITABLE_IDS)
 def test_benchmark_size_limits_are_independent_and_deterministic(spec):
     first = build(spec, limit_train_size=4, limit_test_size=3, seed=7)
     second = build(spec, limit_train_size=4, limit_test_size=3, seed=7)
@@ -205,7 +211,7 @@ def test_benchmark_size_limits_are_independent_and_deterministic(spec):
     assert (len(train_only.train_dataset), len(train_only.test_dataset)) == (4, 6)
 
 
-@pytest.mark.parametrize("spec", SPECS, ids=IDS)
+@pytest.mark.parametrize("spec", LIMITABLE_SPECS, ids=LIMITABLE_IDS)
 def test_benchmark_rejects_invalid_subset_args_before_loading_data(spec):
     with pytest.raises(ValueError, match="limit_train_size must be a positive integer"):
         spec.benchmark(limit_train_size=0)
@@ -213,6 +219,16 @@ def test_benchmark_rejects_invalid_subset_args_before_loading_data(spec):
         spec.benchmark(limit_test_size=0)
     with pytest.raises(TypeError, match="seed must be an integer"):
         spec.benchmark(seed="42")
+
+
+@pytest.mark.parametrize("benchmark", FULL_SPLIT_BENCHMARKS)
+def test_sequence_benchmarks_always_use_full_splits(benchmark):
+    spec = next(s for s in SPECS if s.benchmark is benchmark)
+    with pytest.raises(TypeError, match="limit_train_size"):
+        spec.benchmark(limit_train_size=4)
+
+    full = build(spec, train_size=10, test_size=6)
+    assert (len(full.train_dataset), len(full.test_dataset)) == (10, 6)
 
 
 @pytest.mark.parametrize(
@@ -266,6 +282,12 @@ def test_ptdb_frame_labels():
     assert _voice_activity_labels(metadata) == [[0, 1, 1, 1, 0], [1, 1, 1]]
 
 
+def test_text_benchmark_uses_space_as_word_delimiter():
+    spec = next(s for s in SPECS if s.benchmark is TIMITTextSequenceModelingBenchmark)
+    benchmark = build(spec)
+    assert benchmark.task.word_delimiter == " "
+
+
 def test_speech_commands_uses_official_train_and_test_splits():
     with patch(
         "audio_benchmark.benchmarks.speech_commands.SpeechCommandsDataset"
@@ -273,3 +295,13 @@ def test_speech_commands_uses_official_train_and_test_splits():
         dataset_cls.side_effect = [MockDataset(10), MockDataset(6)]
         SpeechCommandsClassificationBenchmark()
     assert [c.kwargs["split"] for c in dataset_cls.call_args_list] == ["train", "test"]
+
+
+@pytest.mark.parametrize("benchmark_cls", FULL_SPLIT_BENCHMARKS)
+def test_sequence_benchmarks_reject_invalid_seed_before_loading_data(benchmark_cls):
+    with (
+        patch("audio_benchmark.benchmarks.timit.TIMITDataset") as dataset_cls,
+        pytest.raises(TypeError, match="seed must be an integer"),
+    ):
+        benchmark_cls(seed="x")  # type: ignore[arg-type]
+    dataset_cls.assert_not_called()

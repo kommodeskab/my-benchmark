@@ -45,20 +45,21 @@ for r in results:  # one result per representation
     print(r.representation_index, r.value, r.normalized_value)
 ```
 
-Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechCommands`, `Andemand11/CREMA-D`, `Andemand11/VCTK`, `Andemand11/TIMIT`, `Andemand11/PTDB-TUG`), all stored at 16 kHz with only the metadata the benchmarks use. Labels are read from stored columns, so stratified subsetting and `examine_data` do not decode audio.
+Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechCommands`, `Andemand11/CREMA-D`, `Andemand11/VCTK`, `Andemand11/TIMIT`, `Andemand11/PTDB-TUG`), all stored at 16 kHz with only the metadata the benchmarks use. **`Andemand11/TIMIT` is a private repository** (TIMIT is licensed by the LDC): the TIMIT benchmarks need a Hugging Face token with access to it, e.g. `export HF_TOKEN=...` or `huggingface-cli login`. Labels are read from stored columns, so stratified subsetting and `examine_data` do not decode audio.
 
 | Benchmark | Data (train / test) | Audio | Target | Head | `value` |
 |---|---|---|---|---|---|
 | `SpeechCommandsClassificationBenchmark` | Speech Commands (train 84,843 / test 11,005) | 1 s | 35 words | Ridge | accuracy |
 | `CREMADClassificationBenchmark` | CREMA-D (actor-independent ~80/20) | 3 s | 6 emotions | Ridge | accuracy |
 | `VCTKGenderClassificationBenchmark` | VCTK (subset: 2,048 train / 2,048 test, speaker-disjoint, 50/50 gender) | 3 s | gender | Ridge | accuracy |
-| `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train / test) | 3 s | speech duration | Transformer | R² |
-| `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train / test) | full | phoneme sequence | Transformer decoder | token error rate |
-| `TIMITTextSequenceModelingBenchmark` | TIMIT (train / test) | full | word sequence | Transformer decoder | token error rate |
+| `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | 8 s | speech duration | Transformer | R² |
+| `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full | 38 speech phonemes (Lee & Hon 39-phone folding, silence removed) | Transformer decoder | phoneme error rate |
+| `TIMITTextSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full | characters (a-z, apostrophe, space) | Transformer decoder | character error rate (word error rate in `metrics["word_error_rate"]`) |
 | `PTDBPitchClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | one of 12 equal-frequency pitch bins per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
 | `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
 
-All audio is resampled to 16 kHz and normalized. Every benchmark takes `limit_train_size` and
+All audio is resampled to 16 kHz and normalized. Every benchmark except the two TIMIT sequence modeling
+benchmarks (which always use the full splits and only take `seed` for the probe, and `data_dir`) takes `limit_train_size` and
 `limit_test_size` (optional caps on the number of train / test samples; `None` keeps the full split,
 so you can e.g. train on a small subset and still evaluate on the full test set), `seed` (subset
 seed, default 42) and `data_dir` (download location). All classification benchmarks (global and
@@ -67,7 +68,8 @@ the full split (a limit too small to cover every class raises an error). The TIM
 random subsets. Classification tasks raise a `TaskError` unless the train and test labels contain exactly the same
 classes.
 
-**Reproducibility:** the three TIMIT heads are trained with torch's global RNG. Call
+**Reproducibility:** the two TIMIT sequence probes seed torch's global RNG with their `seed` argument (default 42) when
+they are fitted. The TIMIT speech duration head is trained with torch's global RNG without seeding: call
 `torch.manual_seed(...)` before `run` to get repeatable numbers.
 
 ## Build a custom benchmark

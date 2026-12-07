@@ -8,14 +8,21 @@ import torch
 from datasets import load_dataset
 from torch.utils.data import Dataset
 
+_METADATA_COLUMNS = ["phonemes", "characters", "speech_duration"]
+
 
 class TIMITDataset(Dataset):
     """TIMIT acoustic-phonetic continuous speech corpus dataset.
 
-    Loads the TIMIT dataset from Hugging Face ("Andemand11/TIMIT") with speaker,
-    dialect, phonetic, and speech segment metadata. ``speech_start``/``speech_end`` are
-    the first word onset and last word offset in seconds, and ``speech_duration`` is
-    their difference.
+    Loads the re-hosted TIMIT dataset from the private Hugging Face repository
+    "Andemand11/TIMIT" (a Hugging Face token with access is required, e.g. via the
+    ``HF_TOKEN`` environment variable). The standard train (3,696 utterances, 462
+    speakers) and test (1,344 utterances, 168 speakers) splits are used, without the SA
+    sentences. The metadata holds ``phonemes`` (speech-only phone sequence: the 61 TIMIT
+    labels folded to the 39 classes of Lee & Hon (1989), with silence, closures and the
+    glottal stop removed), ``characters`` (the sentence as single characters: lowercase
+    letters, apostrophe and space), and ``speech_duration`` (seconds from the first word
+    onset to the last word offset).
 
     Args:
         split: Dataset split to load ('train' or 'test').
@@ -45,6 +52,11 @@ class TIMITDataset(Dataset):
             cache_dir=None if data_dir is None else str(data_dir),
         )
 
+    @cached_property
+    def metadata(self) -> list[dict[str, Any]]:
+        """Metadata dict of every sample, read without decoding audio."""
+        return list(self.dataset.select_columns(_METADATA_COLUMNS))
+
     def __len__(self) -> int:
         """Return the number of samples in the split.
 
@@ -63,41 +75,15 @@ class TIMITDataset(Dataset):
             dict[str, Any]: Dictionary containing:
                 - "waveform": torch.Tensor of shape (1, T).
                 - "sample_rate": Audio sample rate as int.
-                - "metadata": Metadata dictionary containing 'dialect_region', 'speaker_id',
-                  'text', 'phonemes', 'speech_start', 'speech_end', and 'speech_duration'.
+                - "metadata": Metadata dictionary with keys 'phonemes', 'characters'
+                  and 'speech_duration'.
         """
         sample = self.dataset[idx]
         waveform = torch.as_tensor(
             sample["audio"]["array"], dtype=torch.float32
         ).unsqueeze(0)
-        sample_rate = int(sample["audio"]["sampling_rate"])
         return {
             "waveform": waveform,
-            "sample_rate": sample_rate,
-            "metadata": self._build_metadata(sample, sample_rate),
-        }
-
-    @cached_property
-    def metadata(self) -> list[dict[str, Any]]:
-        """Metadata dict of every sample, read without decoding audio."""
-        sample_rate = self.dataset.features["audio"].sampling_rate
-        columns = self.dataset.select_columns(
-            ["dialect_region", "speaker_id", "words", "phonemes"]
-        )
-        return [self._build_metadata(row, sample_rate) for row in columns]
-
-    @staticmethod
-    def _build_metadata(sample: dict[str, Any], sample_rate: int) -> dict[str, Any]:
-        """Build the metadata dict of a raw sample; word timings are in samples."""
-        words = sample["words"]
-        speech_start = float(words["start"][0]) / sample_rate
-        speech_end = float(words["end"][-1]) / sample_rate
-        return {
-            "dialect_region": sample["dialect_region"],
-            "speaker_id": sample["speaker_id"],
-            "text": words["text"],
-            "phonemes": sample["phonemes"]["text"],
-            "speech_start": speech_start,
-            "speech_end": speech_end,
-            "speech_duration": speech_end - speech_start,
+            "sample_rate": int(sample["audio"]["sampling_rate"]),
+            "metadata": self.metadata[idx],
         }

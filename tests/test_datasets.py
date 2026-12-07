@@ -93,18 +93,11 @@ def test_speech_commands_label_is_class_index():
 
 
 def _timit_hf(size: int = 3):
-    words = {
-        "text": ["she", "had", "your"],
-        "start": [1600, 4800, 8000],
-        "end": [4800, 8000, 16000],
-    }
     return make_hf_dataset(
         {
-            "dialect_region": ["DR1"] * size,
-            "speaker_id": [f"SPK{i:02d}" for i in range(size)],
-            "words": [words] * size,
-            "phonemes": [{"text": ["sh", "iy", "hh"], "start": [0] * 3, "end": [1] * 3}]
-            * size,
+            "phonemes": [["sh", "iy", "hh"]] * size,
+            "characters": [list("she had")] * size,
+            "speech_duration": [0.5 + i for i in range(size)],
         }
     )
 
@@ -127,7 +120,8 @@ class TestTIMITDataset:
         decode.assert_not_called()
 
         assert metadata == [timit[i]["metadata"] for i in range(3)]
-        assert metadata[0]["speech_start"] == 1600 / 16000
-        assert metadata[0]["speech_end"] == 1.0
-        assert metadata[0]["speech_duration"] == (16000 - 1600) / 16000
-        assert metadata[1]["speaker_id"] == "SPK01"
+        assert metadata[1] == {
+            "phonemes": ["sh", "iy", "hh"],
+            "characters": list("she had"),
+            "speech_duration": 1.5,
+        }
