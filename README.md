@@ -49,14 +49,14 @@ Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechComman
 
 | Benchmark | Data (train / test) | Audio | Target | Head | `value` |
 |---|---|---|---|---|---|
-| `SpeechCommandsClassificationBenchmark` | Speech Commands (train / val) | 1 s | 35 words | Ridge | accuracy |
+| `SpeechCommandsClassificationBenchmark` | Speech Commands (train 84,843 / test 11,005) | 1 s | 35 words | Ridge | accuracy |
 | `CREMADClassificationBenchmark` | CREMA-D (actor-independent ~80/20) | 3 s | 6 emotions | Ridge | accuracy |
-| `VCTKGenderClassificationBenchmark` | VCTK (train / validation) | 3 s | gender | Ridge | accuracy |
+| `VCTKGenderClassificationBenchmark` | VCTK (subset: 2,048 train / 2,048 test, speaker-disjoint, 50/50 gender) | 3 s | gender | Ridge | accuracy |
 | `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train / test) | 3 s | speech duration | Transformer | R² |
 | `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train / test) | full | phoneme sequence | Transformer decoder | token error rate |
 | `TIMITTextSequenceModelingBenchmark` | TIMIT (train / test) | full | word sequence | Transformer decoder | token error rate |
-| `PTDBPitchClassificationBenchmark` | PTDB-TUG (random 80/20) | full | one of 12 equal-frequency pitch bins per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
-| `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (random 80/20) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
+| `PTDBPitchClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | one of 12 equal-frequency pitch bins per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
+| `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
 
 All audio is resampled to 16 kHz and normalized. Every benchmark takes `limit_train_size` and
 `limit_test_size` (optional caps on the number of train / test samples; `None` keeps the full split,

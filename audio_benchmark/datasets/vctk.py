@@ -13,11 +13,11 @@ class VCTKDataset(Dataset):
     """VCTK corpus audio dataset for speaker gender benchmarking.
 
     Loads the 16 kHz re-hosted VCTK dataset from Hugging Face ("Andemand11/VCTK"), whose
-    train and validation splits have disjoint speakers. The label is the speaker gender
+    train and test splits (2,048 gender-balanced clips each) have disjoint speakers. The label is the speaker gender
     ('F' or 'M').
 
     Args:
-        split: Dataset split to load ('train' or 'val').
+        split: Dataset split to load ('train' or 'test').
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
 
     Attributes:
@@ -25,17 +25,17 @@ class VCTKDataset(Dataset):
             decoding audio.
 
     Raises:
-        ValueError: If split is not 'train' or 'val'.
+        ValueError: If split is not 'train' or 'test'.
     """
 
     def __init__(
         self,
-        split: Literal["train", "val"],
+        split: Literal["train", "test"],
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize VCTKDataset."""
-        if split not in ("train", "val"):
-            raise ValueError(f"split must be 'train' or 'val', got {split!r}")
+        if split not in ("train", "test"):
+            raise ValueError(f"split must be 'train' or 'test', got {split!r}")
 
         super().__init__()
         self.dataset = load_dataset(

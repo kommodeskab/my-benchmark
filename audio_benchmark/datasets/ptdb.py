@@ -20,8 +20,8 @@ class PTDBTUGDataset(Dataset):
     """PTDB-TUG audio dataset for pitch tracking and voice activity benchmarks.
 
     Loads the 16 kHz re-hosted PTDB-TUG dataset from Hugging Face ("Andemand11/PTDB-TUG")
-    with fixed train (80%) and validation (20%) splits. The splits are random by
-    utterance, so speakers occur in both.
+    with fixed train (16 speakers) and test (4 speakers: F01, F02, M04, M05) splits, so the
+    splits are speaker-disjoint and the test split holds 944 of the 4,718 utterances.
 
     Each clip is trimmed to its voiced region plus ``VOICED_PADDING_FRAMES`` frames on
     each side. Targets are stored on the Hub per 10 ms annotation frame: voice activity
@@ -30,7 +30,7 @@ class PTDBTUGDataset(Dataset):
     pitch bins whose edges are quantiles of the voiced cents of the full train split).
 
     Args:
-        split: Dataset split to load ('train' or 'val').
+        split: Dataset split to load ('train' or 'test').
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
 
     Attributes:
@@ -38,17 +38,17 @@ class PTDBTUGDataset(Dataset):
             decoding audio.
 
     Raises:
-        ValueError: If split is not 'train' or 'val'.
+        ValueError: If split is not 'train' or 'test'.
     """
 
     def __init__(
         self,
-        split: Literal["train", "val"],
+        split: Literal["train", "test"],
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize PTDBTUGDataset."""
-        if split not in ("train", "val"):
-            raise ValueError(f"split must be 'train' or 'val', got {split!r}")
+        if split not in ("train", "test"):
+            raise ValueError(f"split must be 'train' or 'test', got {split!r}")
 
         super().__init__()
         self.dataset = load_dataset(

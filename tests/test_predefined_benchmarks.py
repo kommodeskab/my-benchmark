@@ -264,3 +264,12 @@ def test_ptdb_frame_labels():
 
     assert _pitch_class_labels(metadata) == [[3, 3, 12], [1, 1, 1]]
     assert _voice_activity_labels(metadata) == [[0, 1, 1, 1, 0], [1, 1, 1]]
+
+
+def test_speech_commands_uses_official_train_and_test_splits():
+    with patch(
+        "audio_benchmark.benchmarks.speech_commands.SpeechCommandsDataset"
+    ) as dataset_cls:
+        dataset_cls.side_effect = [MockDataset(10), MockDataset(6)]
+        SpeechCommandsClassificationBenchmark()
+    assert [c.kwargs["split"] for c in dataset_cls.call_args_list] == ["train", "test"]

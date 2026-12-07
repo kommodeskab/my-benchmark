@@ -17,7 +17,7 @@ class CREMADClassificationBenchmark(AudioBenchmark):
     """CREMA-D 6-class emotion classification benchmark.
 
     - Data: CREMA-D (Hugging Face "Andemand11/CREMA-D"), fixed actor-independent ~80/20
-      train/validation split with matched gender ratios.
+      train/test split with matched gender ratios.
     - Audio: 16 kHz, cropped or zero-padded to 48,000 samples (3 s), and
       normalized to zero mean and unit variance.
     - Task: ``GlobalClassificationTask`` on the emotion ``label`` with mean pooling and a
@@ -50,8 +50,8 @@ class CREMADClassificationBenchmark(AudioBenchmark):
         # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(limit_train_size, limit_test_size, seed)
         train_data = CREMADDataset(split="train", data_dir=data_dir)
-        test_data = CREMADDataset(split="val", data_dir=data_dir)
-        train_ds, val_ds = prepare_benchmark_datasets(
+        test_data = CREMADDataset(split="test", data_dir=data_dir)
+        train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=train_data,
             test_dataset=test_data,
             sample_rate=16000,
@@ -65,6 +65,9 @@ class CREMADClassificationBenchmark(AudioBenchmark):
         )
         super().__init__(
             train_dataset=train_ds,
-            test_dataset=val_ds,
-            task=GlobalClassificationTask(classifier=RidgeBenchmarkClassifier()),
+            test_dataset=test_ds,
+            task=GlobalClassificationTask(
+                classifier=RidgeBenchmarkClassifier(),
+                label_key="label",
+            ),
         )

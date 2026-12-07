@@ -54,15 +54,15 @@ class TestPTDBTUGDataset:
     """Tests for PTDBTUGDataset."""
 
     def test_invalid_split_raises(self) -> None:
-        with pytest.raises(ValueError, match="split must be 'train' or 'val'"):
-            PTDBTUGDataset(split="test")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="split must be 'train' or 'test'"):
+            PTDBTUGDataset(split="val")  # type: ignore[arg-type]
 
     def test_loads_split_from_hub_repo(self) -> None:
         with patch("audio_benchmark.datasets.ptdb.load_dataset") as load:
             load.return_value = _default_ptdb_hf()
-            PTDBTUGDataset(split="val", data_dir="/custom/hf_data")
+            PTDBTUGDataset(split="test", data_dir="/custom/hf_data")
         load.assert_called_once_with(
-            "Andemand11/PTDB-TUG", split="val", cache_dir="/custom/hf_data"
+            "Andemand11/PTDB-TUG", split="test", cache_dir="/custom/hf_data"
         )
 
     def test_output_schema(self) -> None:

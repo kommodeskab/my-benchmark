@@ -16,8 +16,9 @@ from audio_benchmark.tasks.global_classification import GlobalClassificationTask
 class VCTKGenderClassificationBenchmark(AudioBenchmark):
     """VCTK speaker gender classification benchmark.
 
-    - Data: VCTK (Hugging Face "Andemand11/VCTK"), its "train" and "val" splits (disjoint
-      speakers).
+    - Data: VCTK (Hugging Face "Andemand11/VCTK"), a gender-balanced subset with
+      2,048 clips in each of its "train" and "test" splits (1,024 female and 1,024 male
+      clips each; the splits have disjoint speakers, about 55 per split).
     - Audio: 16 kHz, cropped or zero-padded to 48,000 samples (3 s), and
       normalized to zero mean and unit variance.
     - Task: ``GlobalClassificationTask`` on the ``gender`` string with mean pooling and a
@@ -50,8 +51,8 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
         # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(limit_train_size, limit_test_size, seed)
         train_data = VCTKDataset(split="train", data_dir=data_dir)
-        test_data = VCTKDataset(split="val", data_dir=data_dir)
-        train_ds, val_ds = prepare_benchmark_datasets(
+        test_data = VCTKDataset(split="test", data_dir=data_dir)
+        train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=train_data,
             test_dataset=test_data,
             sample_rate=16000,
@@ -65,7 +66,7 @@ class VCTKGenderClassificationBenchmark(AudioBenchmark):
         )
         super().__init__(
             train_dataset=train_ds,
-            test_dataset=val_ds,
+            test_dataset=test_ds,
             task=GlobalClassificationTask(
                 classifier=RidgeBenchmarkClassifier(),
                 label_key="gender",

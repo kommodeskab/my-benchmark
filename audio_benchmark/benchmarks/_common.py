@@ -52,7 +52,7 @@ def prepare_benchmark_datasets(
 
     Args:
         train_dataset: Raw training split dataset.
-        test_dataset: Raw validation or test split dataset.
+        test_dataset: Raw held-out test split dataset.
         sample_rate: Target audio sampling rate in Hz.
         length: Fixed audio length in samples (crop/pad), or None to keep clip lengths.
         normalize: Whether to normalize waveforms to zero mean and unit variance.

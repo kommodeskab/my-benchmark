@@ -13,11 +13,11 @@ class CREMADDataset(Dataset):
     """CREMA-D audio dataset for emotion recognition benchmarking.
 
     Loads the 16 kHz re-hosted CREMA-D dataset from Hugging Face ("Andemand11/CREMA-D"),
-    which has fixed actor-independent, gender-balanced train (~80%) and validation (~20%)
+    which has fixed actor-independent, gender-balanced train (~80%) and test (~20%)
     splits. The label is the emotion name (anger, disgust, fear, happy, neutral, sad).
 
     Args:
-        split: Dataset split to load ('train' or 'val').
+        split: Dataset split to load ('train' or 'test').
         data_dir: Directory where Hugging Face stores the downloaded dataset. If None, the Hugging Face default location is used.
 
     Attributes:
@@ -25,17 +25,17 @@ class CREMADDataset(Dataset):
             decoding audio.
 
     Raises:
-        ValueError: If split is not 'train' or 'val'.
+        ValueError: If split is not 'train' or 'test'.
     """
 
     def __init__(
         self,
-        split: Literal["train", "val"],
+        split: Literal["train", "test"],
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize CREMADDataset."""
-        if split not in ("train", "val"):
-            raise ValueError(f"split must be 'train' or 'val', got {split!r}")
+        if split not in ("train", "test"):
+            raise ValueError(f"split must be 'train' or 'test', got {split!r}")
 
         super().__init__()
         self.dataset = load_dataset(

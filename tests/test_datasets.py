@@ -15,8 +15,8 @@ from audio_benchmark.datasets import (
 )
 
 CLASSIFICATION_CASES = [
-    (CREMADDataset, "cremad", "Andemand11/CREMA-D", "label", ["anger", "sad"], "val"),
-    (VCTKDataset, "vctk", "Andemand11/VCTK", "gender", ["F", "M"], "val"),
+    (CREMADDataset, "cremad", "Andemand11/CREMA-D", "label", ["anger", "sad"], "test"),
+    (VCTKDataset, "vctk", "Andemand11/VCTK", "gender", ["F", "M"], "test"),
     (
         SpeechCommandsDataset,
         "speechcommands",

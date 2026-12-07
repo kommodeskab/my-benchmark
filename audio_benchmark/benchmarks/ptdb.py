@@ -24,8 +24,8 @@ def _voice_activity_labels(metadata: list[dict[str, Any]]) -> list[list[int]]:
 class PTDBPitchClassificationBenchmark(AudioBenchmark):
     """PTDB-TUG frame-level pitch classification benchmark.
 
-    - Data: PTDB-TUG (Hugging Face "Andemand11/PTDB-TUG"), fixed 80/20 random
-      train/validation split by utterance. Each clip is trimmed to its voiced region plus
+    - Data: PTDB-TUG (Hugging Face "Andemand11/PTDB-TUG"), fixed
+      speaker-disjoint split (16 train speakers, 4 test speakers). Each clip is trimmed to its voiced region plus
       10 annotation frames on each side, so clips contain little silence.
     - Audio: 16 kHz and normalized to zero mean and unit variance; clips keep
       their own length.
@@ -62,8 +62,8 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(limit_train_size, limit_test_size, seed)
         train_data = PTDBTUGDataset(split="train", data_dir=data_dir)
-        test_data = PTDBTUGDataset(split="val", data_dir=data_dir)
-        train_ds, val_ds = prepare_benchmark_datasets(
+        test_data = PTDBTUGDataset(split="test", data_dir=data_dir)
+        train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=train_data,
             test_dataset=test_data,
             sample_rate=16000,
@@ -77,7 +77,7 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
         )
         super().__init__(
             train_dataset=train_ds,
-            test_dataset=val_ds,
+            test_dataset=test_ds,
             task=FrameClassificationTask(
                 classifier=RidgeBenchmarkClassifier(),
                 label_key="cents_class",
@@ -89,8 +89,8 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
 class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
     """PTDB-TUG frame-level voice activity classification benchmark.
 
-    - Data: PTDB-TUG (Hugging Face "Andemand11/PTDB-TUG"), fixed 80/20 random
-      train/validation split by utterance. Each clip is trimmed to its voiced region plus
+    - Data: PTDB-TUG (Hugging Face "Andemand11/PTDB-TUG"), fixed
+      speaker-disjoint split (16 train speakers, 4 test speakers). Each clip is trimmed to its voiced region plus
       10 annotation frames on each side, so clips contain little silence.
     - Audio: 16 kHz and normalized to zero mean and unit variance; clips keep
       their own length.
@@ -125,8 +125,8 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(limit_train_size, limit_test_size, seed)
         train_data = PTDBTUGDataset(split="train", data_dir=data_dir)
-        test_data = PTDBTUGDataset(split="val", data_dir=data_dir)
-        train_ds, val_ds = prepare_benchmark_datasets(
+        test_data = PTDBTUGDataset(split="test", data_dir=data_dir)
+        train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=train_data,
             test_dataset=test_data,
             sample_rate=16000,
@@ -140,7 +140,7 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
         )
         super().__init__(
             train_dataset=train_ds,
-            test_dataset=val_ds,
+            test_dataset=test_ds,
             task=FrameClassificationTask(
                 classifier=RidgeBenchmarkClassifier(),
                 label_key="voice_activity",

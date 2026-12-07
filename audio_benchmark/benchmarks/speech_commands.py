@@ -17,7 +17,7 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
     """Speech Commands 35-class spoken command classification benchmark.
 
     - Data: Speech Commands v0.02 (Hugging Face "Andemand11/SpeechCommands"), official
-      training and validation splits.
+      training and test splits (speaker-disjoint).
     - Audio: 16 kHz, cropped or zero-padded to 16,000 samples (1 s), and
       normalized to zero mean and unit variance.
     - Task: ``GlobalClassificationTask`` on the command ``label`` (index into ``SPEECHCOMMANDS_LABELS``) with mean pooling and a
@@ -50,8 +50,8 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
         # Validate before loading the datasets, which may trigger a download.
         validate_subset_args(limit_train_size, limit_test_size, seed)
         train_data = SpeechCommandsDataset(split="train", data_dir=data_dir)
-        test_data = SpeechCommandsDataset(split="val", data_dir=data_dir)
-        train_ds, val_ds = prepare_benchmark_datasets(
+        test_data = SpeechCommandsDataset(split="test", data_dir=data_dir)
+        train_ds, test_ds = prepare_benchmark_datasets(
             train_dataset=train_data,
             test_dataset=test_data,
             sample_rate=16000,
@@ -65,6 +65,9 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
         )
         super().__init__(
             train_dataset=train_ds,
-            test_dataset=val_ds,
-            task=GlobalClassificationTask(classifier=RidgeBenchmarkClassifier()),
+            test_dataset=test_ds,
+            task=GlobalClassificationTask(
+                classifier=RidgeBenchmarkClassifier(),
+                label_key="label",
+            ),
         )
