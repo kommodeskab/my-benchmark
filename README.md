@@ -59,10 +59,16 @@ Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechComman
 | `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
 
 All audio is resampled to 16 kHz and normalized. Every benchmark except the two TIMIT sequence modeling
-benchmarks (which always use the full splits and only take `seed` for the probe, and `data_dir`) takes `limit_train_size` and
+benchmarks (which always use the full splits and only take `epochs` and `seed` for the probe, and `data_dir`) takes `limit_train_size` and
 `limit_test_size` (optional caps on the number of train / test samples; `None` keeps the full split,
 so you can e.g. train on a small subset and still evaluate on the full test set), `seed` (subset
-seed, default 42) and `data_dir` (download location). All classification benchmarks (global and
+seed, default 42) and `data_dir` (download location). The two TIMIT sequence benchmarks also take `epochs`
+(probe training epochs, default 80).
+
+**Low-data default:** `limit_train_size` defaults to a small number of training samples (Speech Commands 1024,
+CREMA-D 256, PTDB pitch 64, PTDB voice activity 16, TIMIT speech duration 256, VCTK gender 64). These defaults
+simulate a low-data environment, where models are tested on very little labeled data. Pass
+`limit_train_size=None` to train on the full split. All classification benchmarks (global and
 frame-wise) draw class-stratified subsets: every class occurs at least once and the class distribution follows
 the full split (a limit too small to cover every class raises an error). The TIMIT benchmarks draw uniform
 random subsets. Classification tasks raise a `TaskError` unless the train and test labels contain exactly the same

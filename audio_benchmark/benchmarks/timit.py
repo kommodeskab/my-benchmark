@@ -29,7 +29,7 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
     ``run`` for reproducible results.
 
     Args:
-        limit_train_size: Optional cap on the number of training samples. The subset is a
+        limit_train_size: Optional cap on the number of training samples. Defaults to 256; None uses the full split. The subset is a
             deterministic random permutation drawn with ``seed``.
         limit_test_size: Optional cap on the number of test samples, sampled like the
             training subset. If None, the full test split is used.
@@ -44,7 +44,7 @@ class TIMITSpeechDurationRegressionBenchmark(AudioBenchmark):
 
     def __init__(
         self,
-        limit_train_size: int | None = None,
+        limit_train_size: int | None = 256,
         limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
@@ -90,6 +90,7 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
     number generator with ``seed`` when it is fitted.
 
     Args:
+        epochs: Number of probe training epochs. Defaults to 80.
         seed: Seed for the probe's weight initialization, dropout and batch shuffling.
             Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
@@ -101,6 +102,7 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
 
     def __init__(
         self,
+        epochs: int = 80,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
@@ -127,7 +129,7 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
                     num_layers=4,
                     dim_feedforward=1024,
                     dropout=0.1,
-                    epochs=80,
+                    epochs=epochs,
                     batch_size=32,
                     lr=3e-4,
                     seed=seed,
@@ -155,6 +157,7 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
     number generator with ``seed`` when it is fitted.
 
     Args:
+        epochs: Number of probe training epochs. Defaults to 80.
         seed: Seed for the probe's weight initialization, dropout and batch shuffling.
             Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
@@ -166,6 +169,7 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
 
     def __init__(
         self,
+        epochs: int = 80,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
@@ -192,7 +196,7 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
                     num_layers=4,
                     dim_feedforward=1024,
                     dropout=0.1,
-                    epochs=80,
+                    epochs=epochs,
                     batch_size=32,
                     lr=3e-4,
                     seed=seed,

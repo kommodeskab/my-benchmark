@@ -35,7 +35,7 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
       ``ignore_label=0``. Main metric: frame accuracy.
 
     Args:
-        limit_train_size: Optional cap on the number of training samples. The subset is a
+        limit_train_size: Optional cap on the number of training samples. Defaults to 64; None uses the full split. The subset is a
             class-stratified selection drawn with ``seed`` over the per-frame pitch classes:
             every class occurs at least once and the frame class distribution follows the
             full split.
@@ -53,7 +53,7 @@ class PTDBPitchClassificationBenchmark(AudioBenchmark):
 
     def __init__(
         self,
-        limit_train_size: int | None = None,
+        limit_train_size: int | None = 64,
         limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
@@ -99,7 +99,7 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
       accuracy.
 
     Args:
-        limit_train_size: Optional cap on the number of training samples. The subset is a
+        limit_train_size: Optional cap on the number of training samples. Defaults to 16; None uses the full split. The subset is a
             class-stratified selection drawn with ``seed`` over the per-frame voiced and
             unvoiced labels, so the frame class distribution follows the full split.
         limit_test_size: Optional cap on the number of test samples, sampled like the
@@ -116,7 +116,7 @@ class PTDBVoiceActivityClassificationBenchmark(AudioBenchmark):
 
     def __init__(
         self,
-        limit_train_size: int | None = None,
+        limit_train_size: int | None = 16,
         limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,

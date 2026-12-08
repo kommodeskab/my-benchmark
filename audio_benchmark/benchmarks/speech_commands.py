@@ -24,7 +24,7 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
       ``RidgeBenchmarkClassifier`` head. Main metric: accuracy.
 
     Args:
-        limit_train_size: Optional cap on the number of training samples. The subset is a
+        limit_train_size: Optional cap on the number of training samples. Defaults to 1024; None uses the full split. The subset is a
             class-stratified selection drawn with ``seed``: every class occurs at least
             once and the class distribution follows the full split.
         limit_test_size: Optional cap on the number of test samples, sampled like the
@@ -41,7 +41,7 @@ class SpeechCommandsClassificationBenchmark(AudioBenchmark):
 
     def __init__(
         self,
-        limit_train_size: int | None = None,
+        limit_train_size: int | None = 1024,
         limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
