@@ -13,7 +13,10 @@ from audio_benchmark.benchmarks.timit import (
     TIMITSpeechDurationRegressionBenchmark,
     TIMITTextSequenceModelingBenchmark,
 )
-from audio_benchmark.benchmarks.vctk import VCTKGenderClassificationBenchmark
+from audio_benchmark.benchmarks.vctk import (
+    VCTKGenderClassificationBenchmark,
+    VCTKReconstructionBenchmark,
+)
 
 __all__ = [
     "CREMADClassificationBenchmark",
@@ -24,4 +27,5 @@ __all__ = [
     "TIMITSpeechDurationRegressionBenchmark",
     "TIMITTextSequenceModelingBenchmark",
     "VCTKGenderClassificationBenchmark",
+    "VCTKReconstructionBenchmark",
 ]

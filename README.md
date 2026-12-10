@@ -52,6 +52,7 @@ Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechComman
 | `SpeechCommandsClassificationBenchmark` | Speech Commands (train 84,843 / test 11,005) | 1 s | 35 words | Ridge | accuracy |
 | `CREMADClassificationBenchmark` | CREMA-D (actor-independent ~80/20) | 3 s | 6 emotions | Ridge | accuracy |
 | `VCTKGenderClassificationBenchmark` | VCTK (subset: 2,048 train / 2,048 test, speaker-disjoint, 50/50 gender) | 3 s | gender | Ridge | accuracy |
+| `VCTKReconstructionBenchmark` | VCTK (subset: 2,048 train / 2,048 test, speaker-disjoint) | 3 s | input waveform | Transformer + ConvTranspose1d | SNR (dB) |
 | `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | 8 s | speech duration | Transformer | R² |
 | `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full | 38 speech phonemes (Lee & Hon 39-phone folding, silence removed) | Transformer decoder | phoneme error rate |
 | `TIMITTextSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full | characters (a-z, apostrophe, space) | Transformer decoder | character error rate (word error rate in `metrics["word_error_rate"]`) |
@@ -62,19 +63,19 @@ All audio is resampled to 16 kHz and normalized. Every benchmark except the two 
 benchmarks (which always use the full splits and only take `epochs` and `seed` for the probe, and `data_dir`) takes `limit_train_size` and
 `limit_test_size` (optional caps on the number of train / test samples; `None` keeps the full split,
 so you can e.g. train on a small subset and still evaluate on the full test set), `seed` (subset
-seed, default 42) and `data_dir` (download location). The two TIMIT sequence benchmarks also take `epochs`
-(probe training epochs, default 80).
+and probe seed, default 42) and `data_dir` (download location). The two TIMIT sequence benchmarks also take `epochs`
+(probe training epochs, default 80), and `VCTKReconstructionBenchmark` uses the full splits by default (`limit_train_size=None`, `limit_test_size=None`) and takes `epochs` (default 50).
 
 **Low-data default:** `limit_train_size` defaults to a small number of training samples (Speech Commands 1024,
-CREMA-D 256, PTDB pitch 64, PTDB voice activity 16, TIMIT speech duration 256, VCTK gender 64). These defaults
+CREMA-D 256, PTDB pitch 64, PTDB voice activity 16, TIMIT speech duration 256, VCTK gender 64), whereas `VCTKReconstructionBenchmark` defaults to the full 2,048 / 2,048 splits. These defaults
 simulate a low-data environment, where models are tested on very little labeled data. Pass
 `limit_train_size=None` to train on the full split. All classification benchmarks (global and
 frame-wise) draw class-stratified subsets: every class occurs at least once and the class distribution follows
-the full split (a limit too small to cover every class raises an error). The TIMIT benchmarks draw uniform
-random subsets. Classification tasks raise a `TaskError` unless the train and test labels contain exactly the same
+the full split (a limit too small to cover every class raises an error). `TIMITSpeechDurationRegressionBenchmark` and `VCTKReconstructionBenchmark` draw uniform
+random subsets when size limits are set. Classification tasks raise a `TaskError` unless the train and test labels contain exactly the same
 classes.
 
-**Reproducibility:** the two TIMIT sequence probes seed torch's global RNG with their `seed` argument (default 42) when
+**Reproducibility:** the two TIMIT sequence probes and `VCTKReconstructionBenchmark` seed torch's global RNG with their `seed` argument (default 42) when
 they are fitted. The TIMIT speech duration head is trained with torch's global RNG without seeding: call
 `torch.manual_seed(...)` before `run` to get repeatable numbers.
 
@@ -122,6 +123,7 @@ test = BaseDataset(MyDataset(test_items), sample_rate=16000, length=16000)
 | `FrameClassificationTask(classifier, label_key="frame_labels", ignore_label=None)` | `frame_labels` | list / 1D tensor of labels | `BaseClassifier` | accuracy |
 | `FrameRegressionTask(regressor, target_key="frame_targets")` | `frame_targets` | list / 1D tensor of floats | `BaseRegressor` | R² |
 | `SequenceModelingTask(probe, target_key="tokens")` | `tokens` | list of str or int | `BaseSequenceProbe` | token error rate |
+| `GenerativeWaveformTask(probe, target_key="target_waveform")` | `target_waveform` | `(1, T)` waveform tensor | `BaseWaveformProbe` | SNR (dB) |
 
 Frame tasks interpolate each clip's features to its number of frame labels, so labels can
 be at any frame rate (e.g. 100 Hz). Don't use one label per audio sample.
@@ -133,6 +135,7 @@ Built-in heads:
 - Classifiers: `RidgeBenchmarkClassifier`, `LogisticBenchmarkClassifier`, `KNNBenchmarkClassifier`, `MLPBenchmarkClassifier`, `TransformerBenchmarkClassifier`
 - Regressors: `RidgeBenchmarkRegressor`, `KNNBenchmarkRegressor`, `MLPBenchmarkRegressor`, `TransformerBenchmarkRegressor`
 - Sequence probes: `CTCSequenceProbe`, `TransformerDecoderProbe`
+- Waveform probes: `TransformerWaveformProbe`
 
 ### 3. Head (optional)
 
@@ -174,7 +177,7 @@ print(benchmark.task.examine_data(train, test))  # dataset stats and a trivial b
 
 `run()` returns one `BenchmarkResult` per representation:
 - `value`: the task's main metric
-- `normalized_value`: the main metric rescaled so that the task's trivial baseline scores 0 and the best possible value scores 1, `(value - baseline) / (best - baseline)`; it is not clamped, so it is negative when the model is worse than the baseline. The baseline is the majority-class predictor (classification), the training-mean predictor (regression, R²) or the empty prediction (sequence error rates), scored on the same test split, and is reported as `baseline_value`.
+- `normalized_value`: the main metric rescaled so that the task's trivial baseline scores 0 and the best possible value scores 1, `(value - baseline) / (best - baseline)`; it is not clamped, so it is negative when the model is worse than the baseline. The baseline is the majority-class predictor (classification), the training-mean predictor (regression, R²), the empty prediction (sequence error rates), or the silence prediction (0 dB, scaled against 30 dB for generative waveform tasks), scored on the same test split, and is reported as `baseline_value`.
 - `metrics`: all metrics, including `training_time`
 - `print_summary()`: prints everything
 

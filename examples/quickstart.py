@@ -9,6 +9,7 @@ from audio_benchmark import (
     DummyAudioModel,
     FrameClassificationTask,
     FrameRegressionTask,
+    GenerativeWaveformTask,
     GlobalClassificationTask,
     GlobalRegressionTask,
     KNNBenchmarkClassifier,
@@ -17,6 +18,7 @@ from audio_benchmark import (
     SequenceModelingTask,
     TransformerBenchmarkRegressor,
     TransformerDecoderProbe,
+    TransformerWaveformProbe,
 )
 
 
@@ -35,6 +37,7 @@ def main() -> None:
         FrameRegressionTask(regressor=RidgeBenchmarkRegressor()),
         SequenceModelingTask(probe=CTCSequenceProbe(epochs=10)),
         SequenceModelingTask(probe=TransformerDecoderProbe(epochs=10)),
+        GenerativeWaveformTask(probe=TransformerWaveformProbe(epochs=5)),
     ]
 
     for task in tasks:

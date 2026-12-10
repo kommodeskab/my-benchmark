@@ -7,11 +7,13 @@ from audio_benchmark import (
     CTCSequenceProbe,
     FrameClassificationTask,
     FrameRegressionTask,
+    GenerativeWaveformTask,
     GlobalClassificationTask,
     GlobalRegressionTask,
     KNNBenchmarkClassifier,
     RidgeBenchmarkRegressor,
     SequenceModelingTask,
+    TransformerWaveformProbe,
 )
 from audio_benchmark.exceptions import InvalidDatasetError, TaskError
 
@@ -189,3 +191,38 @@ def test_sequence_modeling_examine_data():
     assert info["baseline_value"] == 1.0
     assert info["baseline_token_error_rate"] == 1.0
     assert info["baseline_sequence_accuracy"] == 0.0
+
+
+def test_generative_waveform_examine_data():
+    import torch
+
+    train_samples = [{"target_waveform": torch.randn(1, 320)} for _ in range(4)]
+    test_samples = [{"target_waveform": torch.randn(1, 320)} for _ in range(2)]
+    ds_train = MetadataDataset(train_samples, audio_length=320)
+    ds_test = MetadataDataset(test_samples, audio_length=320)
+
+    task = GenerativeWaveformTask(
+        probe=TransformerWaveformProbe(
+            d_model=8,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=16,
+            epochs=1,
+            device="cpu",
+        ),
+    )
+    info = task.examine_data(ds_train, ds_test)
+
+    assert info["task"] == "generative_waveform"
+    assert info["total_clips"] == 6
+    assert info["train_clips"] == 4
+    assert info["test_clips"] == 2
+    assert info["target_key"] == "target_waveform"
+    assert info["min_waveform_length"] == 320
+    assert info["max_waveform_length"] == 320
+    assert info["mean_waveform_length"] == 320.0
+    assert info["baseline_strategy"] == "silence"
+    assert info["baseline_metric"] == "snr"
+    assert info["baseline_value"] == pytest.approx(0.0, abs=1e-5)
+    assert info["baseline_snr"] == info["baseline_value"]
+    assert info["baseline_si_snr"] == pytest.approx(0.0, abs=1e-5)

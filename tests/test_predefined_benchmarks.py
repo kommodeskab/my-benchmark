@@ -14,6 +14,7 @@ from audio_benchmark import (
     CREMADClassificationBenchmark,
     DummyAudioModel,
     FrameClassificationTask,
+    GenerativeWaveformTask,
     GlobalClassificationTask,
     GlobalRegressionTask,
     PTDBPitchClassificationBenchmark,
@@ -26,7 +27,9 @@ from audio_benchmark import (
     TIMITTextSequenceModelingBenchmark,
     TransformerBenchmarkRegressor,
     TransformerDecoderProbe,
+    TransformerWaveformProbe,
     VCTKGenderClassificationBenchmark,
+    VCTKReconstructionBenchmark,
 )
 from audio_benchmark.dataset import get_metadata
 
@@ -77,7 +80,7 @@ class Spec:
     head_attr: str
     head: type
     key_attr: str
-    key: str
+    key: str | None
     length: int | None
     ignore_label: int | None = None
 
@@ -111,6 +114,16 @@ SPECS = [
         RidgeBenchmarkClassifier,
         "label_key",
         "gender",
+        48000,
+    ),
+    Spec(
+        VCTKReconstructionBenchmark,
+        "vctk.VCTKDataset",
+        GenerativeWaveformTask,
+        "probe",
+        TransformerWaveformProbe,
+        "target_key",
+        "target_waveform",
         48000,
     ),
     Spec(
@@ -186,10 +199,11 @@ def test_benchmark_configuration(spec):
     benchmark = build(spec)
 
     for split in (benchmark.train_dataset, benchmark.test_dataset):
-        assert isinstance(split, BaseDataset)
-        assert split.sample_rate == 16000
-        assert split.length == spec.length
-        assert split.normalize is True
+        base_split = split if isinstance(split, BaseDataset) else split.dataset
+        assert isinstance(base_split, BaseDataset)
+        assert base_split.sample_rate == 16000
+        assert base_split.length == spec.length
+        assert base_split.normalize is True
     if spec.length is not None:
         assert benchmark.train_dataset[0]["waveform"].shape == (1, spec.length)
 
@@ -206,8 +220,28 @@ def test_benchmark_size_limits_are_independent_and_deterministic(spec):
     train_only = build(spec, limit_train_size=4)
 
     assert (len(first.train_dataset), len(first.test_dataset)) == (4, 3)
-    assert first.train_dataset.dataset.indices == second.train_dataset.dataset.indices
-    assert first.test_dataset.dataset.indices == second.test_dataset.dataset.indices
+    first_train = (
+        first.train_dataset
+        if isinstance(first.train_dataset, BaseDataset)
+        else first.train_dataset.dataset
+    )
+    second_train = (
+        second.train_dataset
+        if isinstance(second.train_dataset, BaseDataset)
+        else second.train_dataset.dataset
+    )
+    first_test = (
+        first.test_dataset
+        if isinstance(first.test_dataset, BaseDataset)
+        else first.test_dataset.dataset
+    )
+    second_test = (
+        second.test_dataset
+        if isinstance(second.test_dataset, BaseDataset)
+        else second.test_dataset.dataset
+    )
+    assert first_train.dataset.indices == second_train.dataset.indices
+    assert first_test.dataset.indices == second_test.dataset.indices
     assert (len(train_only.train_dataset), len(train_only.test_dataset)) == (4, 6)
 
 
@@ -305,3 +339,45 @@ def test_sequence_benchmarks_reject_invalid_seed_before_loading_data(benchmark_c
     ):
         benchmark_cls(seed="x")  # type: ignore[arg-type]
     dataset_cls.assert_not_called()
+
+
+def test_vctk_reconstruction_rejects_invalid_epochs_before_loading_data():
+    for bad_epochs in (0, -3, True):
+        with (
+            patch("audio_benchmark.benchmarks.vctk.VCTKDataset") as dataset_cls,
+            pytest.raises(ValueError, match="epochs must be a positive integer"),
+        ):
+            VCTKReconstructionBenchmark(epochs=bad_epochs)
+        dataset_cls.assert_not_called()
+
+
+def test_vctk_reconstruction_uses_full_splits_and_default_probe_config():
+    spec = next(s for s in SPECS if s.benchmark is VCTKReconstructionBenchmark)
+    benchmark = build(spec, train_size=80, test_size=70)
+
+    assert len(benchmark.train_dataset) == 80
+    assert len(benchmark.test_dataset) == 70
+
+    probe = benchmark.task.probe
+    assert isinstance(probe, TransformerWaveformProbe)
+    assert probe.d_model == 256
+    assert probe.nhead == 4
+    assert probe.num_layers == 4
+    assert probe.dim_feedforward == 1024
+    assert probe.dropout == 0.1
+    assert probe.stride == 320
+    assert probe.kernel_size == 640
+    assert probe.epochs == 50
+    assert probe.batch_size == 32
+    assert probe.lr == 3e-4
+
+    sample = benchmark.train_dataset[0]
+    assert torch.equal(sample["metadata"]["target_waveform"], sample["waveform"])
+
+    small_benchmark = build(spec, train_size=4, test_size=2)
+    info = small_benchmark.task.examine_data(
+        small_benchmark.train_dataset, small_benchmark.test_dataset
+    )
+    assert info["target_key"] == "target_waveform"
+    assert info["min_waveform_length"] == 48000
+    assert info["max_waveform_length"] == 48000

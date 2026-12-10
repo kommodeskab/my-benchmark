@@ -10,6 +10,7 @@ from audio_benchmark import (
     DummyAudioModel,
     FrameClassificationTask,
     FrameRegressionTask,
+    GenerativeWaveformTask,
     GlobalClassificationTask,
     GlobalRegressionTask,
     KNNBenchmarkClassifier,
@@ -17,6 +18,7 @@ from audio_benchmark import (
     RidgeBenchmarkRegressor,
     SequenceModelingTask,
     TransformerDecoderProbe,
+    TransformerWaveformProbe,
 )
 from audio_benchmark.exceptions import TaskError
 from audio_benchmark.tasks.base import (
@@ -52,6 +54,20 @@ TASK_FACTORIES = {
             device="cpu",
         )
     ),
+    "generative_waveform": lambda: GenerativeWaveformTask(
+        probe=TransformerWaveformProbe(
+            d_model=16,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=32,
+            stride=160,
+            kernel_size=320,
+            epochs=1,
+            batch_size=4,
+            device="cpu",
+            show_progress=False,
+        )
+    ),
 }
 
 
@@ -63,6 +79,7 @@ TASK_FACTORIES = {
         (GlobalRegressionTask, "regressor", "BaseRegressor instance, got str"),
         (FrameRegressionTask, "regressor", "BaseRegressor instance, got str"),
         (SequenceModelingTask, "probe", "BaseSequenceProbe, got str"),
+        (GenerativeWaveformTask, "probe", "BaseWaveformProbe, got str"),
     ],
 )
 def test_task_rejects_non_head_objects(task_cls, head_arg, match):

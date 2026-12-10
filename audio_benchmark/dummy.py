@@ -14,7 +14,7 @@ class DummyAudioDataset(Dataset):
     Generates noisy sine waves with one frequency per class. Metadata holds a
     clip ``label`` and ``target`` (the frequency), frame-level ``frame_labels``
     and ``frame_targets`` at 100 frames per second of 16 kHz audio
-    (``audio_length // 160`` frames), and a ``tokens`` sequence.
+    (``audio_length // 160`` frames), a ``tokens`` sequence, and ``target_waveform``.
 
     Args:
         num_samples: Number of synthetic audio samples to generate.
@@ -72,6 +72,7 @@ class DummyAudioDataset(Dataset):
                 "frame_labels": frame_labels,
                 "frame_targets": frame_targets,
                 "tokens": tokens,
+                "target_waveform": audio_tensor,
             }
             self.data.append(
                 {
