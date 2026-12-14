@@ -33,6 +33,18 @@ class MyEncoder(nn.Module):
         return [h1, h2]
 ```
 
+### Pretrained baselines
+
+`HuggingFaceSpeechEncoder` wraps open-source wav2vec 2.0, HuBERT and WavLM checkpoints from the Hugging Face Hub
+(frozen, 16 kHz input) and returns the hidden states of the layers you choose, one representation per layer:
+
+```python
+from audio_benchmark import HuggingFaceSpeechEncoder
+
+model = HuggingFaceSpeechEncoder("facebook/hubert-base-ls960", layers=[3, 6, 9, 12])
+# also e.g. "facebook/wav2vec2-base", "microsoft/wavlm-base-plus"
+```
+
 ## Run a predefined benchmark
 
 ```python

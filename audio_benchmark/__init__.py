@@ -37,6 +37,7 @@ from audio_benchmark.exceptions import (
     TaskError,
 )
 from audio_benchmark.extractor import extract_representations
+from audio_benchmark.huggingface import HuggingFaceSpeechEncoder
 from audio_benchmark.regressors import (
     BaseRegressor,
     KNNBenchmarkRegressor,
@@ -82,6 +83,7 @@ __all__ = [
     "GenerativeWaveformTask",
     "GlobalClassificationTask",
     "GlobalRegressionTask",
+    "HuggingFaceSpeechEncoder",
     "InvalidDatasetError",
     "InvalidModelError",
     "InvalidModelOutputError",
