@@ -180,12 +180,12 @@ SPECS = [
 ]
 IDS = [spec.benchmark.__name__ for spec in SPECS]
 CHEAP_SPECS = [spec for spec in SPECS if spec.head is RidgeBenchmarkClassifier]
-FULL_SPLIT_BENCHMARKS = (
+SEQUENCE_BENCHMARKS = (
     TIMITPhonemeSequenceModelingBenchmark,
     TIMITTextSequenceModelingBenchmark,
 )
-LIMITABLE_SPECS = [s for s in SPECS if s.benchmark not in FULL_SPLIT_BENCHMARKS]
-LIMITABLE_IDS = [s.benchmark.__name__ for s in LIMITABLE_SPECS]
+LIMITABLE_SPECS = SPECS
+LIMITABLE_IDS = IDS
 
 
 def build(spec: Spec, train_size=10, test_size=6, **benchmark_args):
@@ -255,12 +255,9 @@ def test_benchmark_rejects_invalid_subset_args_before_loading_data(spec):
         spec.benchmark(seed="42")
 
 
-@pytest.mark.parametrize("benchmark", FULL_SPLIT_BENCHMARKS)
-def test_sequence_benchmarks_always_use_full_splits(benchmark):
+@pytest.mark.parametrize("benchmark", SEQUENCE_BENCHMARKS)
+def test_sequence_benchmarks_use_full_splits_by_default(benchmark):
     spec = next(s for s in SPECS if s.benchmark is benchmark)
-    with pytest.raises(TypeError, match="limit_train_size"):
-        spec.benchmark(limit_train_size=4)
-
     full = build(spec, train_size=10, test_size=6)
     assert (len(full.train_dataset), len(full.test_dataset)) == (10, 6)
 
@@ -329,16 +326,6 @@ def test_speech_commands_uses_official_train_and_test_splits():
         dataset_cls.side_effect = [MockDataset(10), MockDataset(6)]
         SpeechCommandsClassificationBenchmark()
     assert [c.kwargs["split"] for c in dataset_cls.call_args_list] == ["train", "test"]
-
-
-@pytest.mark.parametrize("benchmark_cls", FULL_SPLIT_BENCHMARKS)
-def test_sequence_benchmarks_reject_invalid_seed_before_loading_data(benchmark_cls):
-    with (
-        patch("audio_benchmark.benchmarks.timit.TIMITDataset") as dataset_cls,
-        pytest.raises(TypeError, match="seed must be an integer"),
-    ):
-        benchmark_cls(seed="x")  # type: ignore[arg-type]
-    dataset_cls.assert_not_called()
 
 
 def test_vctk_reconstruction_rejects_invalid_epochs_before_loading_data():

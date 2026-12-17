@@ -54,8 +54,8 @@ Datasets are downloaded on first use from Hugging Face (`Andemand11/SpeechComman
 | `VCTKGenderClassificationBenchmark` | VCTK (subset: 2,048 train / 2,048 test, speaker-disjoint, 50/50 gender) | 3 s | gender | Ridge | accuracy |
 | `VCTKReconstructionBenchmark` | VCTK (subset: 2,048 train / 2,048 test, speaker-disjoint) | 3 s | input waveform | Transformer + ConvTranspose1d | SNR (dB) |
 | `TIMITSpeechDurationRegressionBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | 8 s | speech duration | Transformer | R² |
-| `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full | 38 speech phonemes (Lee & Hon 39-phone folding, silence removed) | Transformer decoder | phoneme error rate |
-| `TIMITTextSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full | characters (a-z, apostrophe, space) | Transformer decoder | character error rate (word error rate in `metrics["word_error_rate"]`) |
+| `TIMITPhonemeSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full by default | 38 speech phonemes (Lee & Hon 39-phone folding, silence removed) | Transformer decoder | phoneme error rate |
+| `TIMITTextSequenceModelingBenchmark` | TIMIT (train 3,696 / test 1,344, no SA sentences) | full by default | characters (a-z, apostrophe, space) | Transformer decoder | character error rate (word error rate in `metrics["word_error_rate"]`) |
 | `PTDBPitchClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | one of 12 equal-frequency pitch bins per 10 ms frame (unvoiced ignored) | Ridge | frame accuracy |
 | `PTDBVoiceActivityClassificationBenchmark` | PTDB-TUG (speaker-disjoint: 16 train / 4 test speakers) | full | voiced / unvoiced per 10 ms frame | Ridge | frame accuracy |
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from audio_benchmark.benchmark import AudioBenchmark
 from audio_benchmark.benchmarks._common import prepare_benchmark_datasets
-from audio_benchmark.dataset import BaseDataset, validate_subset_args
+from audio_benchmark.dataset import validate_subset_args
 from audio_benchmark.datasets.timit import TIMITDataset
 from audio_benchmark.regressors.models import TransformerBenchmarkRegressor
 from audio_benchmark.tasks.global_regression import GlobalRegressionTask
@@ -86,42 +86,50 @@ class TIMITPhonemeSequenceModelingBenchmark(AudioBenchmark):
       Transformer decoder, greedy decoding). Main metric: phoneme error rate (lower is
       better).
 
-    The full train and test splits are always used. The probe seeds torch's global random
-    number generator with ``seed`` when it is fitted.
+    By default the full train and test splits are used. The probe seeds torch's global
+    random number generator with ``seed`` when it is fitted.
 
     Args:
         epochs: Number of probe training epochs. Defaults to 80.
-        seed: Seed for the probe's weight initialization, dropout and batch shuffling.
-            Defaults to 42.
+        limit_train_size: Optional cap on the number of training samples. If None, the
+            full train split is used. The subset is a deterministic random permutation
+            drawn with ``seed``.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling and for the probe's weight initialization, dropout
+            and batch shuffling. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
+        ValueError: If limit_train_size or limit_test_size is non-positive.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
         epochs: int = 80,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize TIMITPhonemeSequenceModelingBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(None, None, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
+        train_ds, test_ds = prepare_benchmark_datasets(
+            train_dataset=TIMITDataset(split="train", data_dir=data_dir),
+            test_dataset=TIMITDataset(split="test", data_dir=data_dir),
+            sample_rate=16000,
+            length=None,
+            normalize=True,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
+            seed=seed,
+        )
         super().__init__(
-            train_dataset=BaseDataset(
-                dataset=TIMITDataset(split="train", data_dir=data_dir),
-                sample_rate=16000,
-                length=None,
-                normalize=True,
-            ),
-            test_dataset=BaseDataset(
-                dataset=TIMITDataset(split="test", data_dir=data_dir),
-                sample_rate=16000,
-                length=None,
-                normalize=True,
-            ),
+            train_dataset=train_ds,
+            test_dataset=test_ds,
             task=SequenceModelingTask(
                 probe=TransformerDecoderProbe(
                     d_model=256,
@@ -153,42 +161,50 @@ class TIMITTextSequenceModelingBenchmark(AudioBenchmark):
       rate (lower is better); the word error rate is reported as ``word_error_rate`` in
       the result metrics.
 
-    The full train and test splits are always used. The probe seeds torch's global random
-    number generator with ``seed`` when it is fitted.
+    By default the full train and test splits are used. The probe seeds torch's global
+    random number generator with ``seed`` when it is fitted.
 
     Args:
         epochs: Number of probe training epochs. Defaults to 80.
-        seed: Seed for the probe's weight initialization, dropout and batch shuffling.
-            Defaults to 42.
+        limit_train_size: Optional cap on the number of training samples. If None, the
+            full train split is used. The subset is a deterministic random permutation
+            drawn with ``seed``.
+        limit_test_size: Optional cap on the number of test samples, sampled like the
+            training subset. If None, the full test split is used.
+        seed: Seed for subset sampling and for the probe's weight initialization, dropout
+            and batch shuffling. Defaults to 42.
         data_dir: Hugging Face download directory for the raw dataset. If None, the
             Hugging Face default is used.
 
     Raises:
+        ValueError: If limit_train_size or limit_test_size is non-positive.
         TypeError: If seed is not an integer.
     """
 
     def __init__(
         self,
         epochs: int = 80,
+        limit_train_size: int | None = None,
+        limit_test_size: int | None = None,
         seed: int = 42,
         data_dir: str | Path | None = None,
     ) -> None:
         """Initialize TIMITTextSequenceModelingBenchmark."""
         # Validate before loading the datasets, which may trigger a download.
-        validate_subset_args(None, None, seed)
+        validate_subset_args(limit_train_size, limit_test_size, seed)
+        train_ds, test_ds = prepare_benchmark_datasets(
+            train_dataset=TIMITDataset(split="train", data_dir=data_dir),
+            test_dataset=TIMITDataset(split="test", data_dir=data_dir),
+            sample_rate=16000,
+            length=None,
+            normalize=True,
+            limit_train_size=limit_train_size,
+            limit_test_size=limit_test_size,
+            seed=seed,
+        )
         super().__init__(
-            train_dataset=BaseDataset(
-                dataset=TIMITDataset(split="train", data_dir=data_dir),
-                sample_rate=16000,
-                length=None,
-                normalize=True,
-            ),
-            test_dataset=BaseDataset(
-                dataset=TIMITDataset(split="test", data_dir=data_dir),
-                sample_rate=16000,
-                length=None,
-                normalize=True,
-            ),
+            train_dataset=train_ds,
+            test_dataset=test_ds,
             task=SequenceModelingTask(
                 probe=TransformerDecoderProbe(
                     d_model=256,
